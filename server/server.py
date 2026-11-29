@@ -15,6 +15,10 @@ API:
     POST   /api/records          → create / upsert record (body: JSON object)
     PUT    /api/records/<uuid>   → update record (body: JSON object)
     DELETE /api/records/<uuid>   → soft-delete (sets deletedAt)
+
+    GET    /?record=<uuid>              → the webapp, opened to that record's edit form
+    GET    /?record=<uuid>&type=json    → same uuid, but the record's JSON directly
+                                           (equivalent to GET /api/records/<uuid>)
 """
 
 import argparse
@@ -232,7 +236,20 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
-        if path == "/api/records":
+        if path in ("/", "/index.html") and (
+            parse_qs(parsed.query).get("type", [""])[0] == "json"
+        ):
+            # ?record=<uuid>&type=json — same deep link the client reads to
+            # open a record's edit form (boot.js), but answered directly by
+            # the server as JSON instead of serving the webapp. Equivalent to
+            # GET /api/records/<uuid>, just reachable from the same link a
+            # person would otherwise paste into a browser.
+            uuid = parse_qs(parsed.query).get("record", [""])[0]
+            if not uuid:
+                self._send_error_json(400, "Missing 'record' query parameter")
+            else:
+                self._get_record(uuid)
+        elif path == "/api/records":
             self._get_all_records()
         elif m := re.fullmatch(r"/api/records/([^/]+)/versions", path):
             self._get_versions(m.group(1))

@@ -692,10 +692,10 @@ function renderTable(records) {
 
     tr.innerHTML = `
             <td>${entityIcon}${cityLabel}</td>
+            <td class="origin-flags" title="${escapeHtml(r.origin)}">${originFlagsLabel}</td>
             <td>${escapeHtml(r.lastname)}${lnVars}</td>
             <td>${fullFirstname}${fnVars}</td>
             <td>${escapeHtml(r.profession)}</td>
-            <td class="origin-flags" title="${escapeHtml(r.origin)}">${originFlagsLabel}</td>
             <td title="${escapeHtml(residenceCitiesLabel(r))}">${yearSpan.first ?? ""}</td>
             <td title="${escapeHtml(residenceCitiesLabel(r))}">${yearSpan.last ?? ""}</td>
             <td><span class="count-references">${zoteroCount || ""}</span></td>

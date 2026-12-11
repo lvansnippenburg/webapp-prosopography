@@ -1,0 +1,18 @@
+{
+  "name": "prosopography-wysiwyg-build",
+  "private": true,
+  "type": "module",
+  "description": "Build tooling for the Notes field's rich-text (WYSIWYG) editor, built on Milkdown. Outputs a single vendored ESM bundle to ../../src/vendor/milkdown.bundle.js — run `npm run build` after changing anything here. The app has no bundler and never runs this itself; only the committed output is loaded at runtime.",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test-roundtrip.mjs"
+  },
+  "dependencies": {
+    "@milkdown/kit": "^7.5.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0",
+    "global-jsdom": "^25.0.0",
+    "jsdom": "^25.0.0"
+  }
+}

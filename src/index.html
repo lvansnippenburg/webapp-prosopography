@@ -481,10 +481,14 @@
 
 
 
-                        <!-- Notes -->
+                        <!-- Notes — Markdown, edited as rich text (WYSIWYG) via the
+                             vendored Milkdown bundle (modal.js initNotesEditor()). The
+                             textarea stays the actual form field (populateForm/collectRecord
+                             read/write it); Milkdown is mounted over it and keeps it in sync. -->
                         <div class="form-group full-width">
                             <label>Opmerkingen / Notes</label>
-                            <textarea id="field-notes"></textarea>
+                            <textarea id="field-notes" class="hidden"></textarea>
+                            <div id="field-notes-editor" class="milkdown-editor"></div>
                         </div>
 
 

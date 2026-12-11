@@ -1350,6 +1350,66 @@ function validateRelationships(record) {
   return warnings;
 }
 
+// ── Notes field — Milkdown rich-text (WYSIWYG) editor ────────────────
+//
+// #field-notes (a hidden textarea) stays the actual form field: populateForm/
+// clearForm set its value, savePerson()/collectRecord read it. Milkdown is
+// mounted over #field-notes-editor and keeps that textarea's value in sync on
+// every edit (via onChange below), so nothing else in the save path needs to
+// know a WYSIWYG editor is involved. The bundle (src/vendor/milkdown.bundle.js,
+// built from tools/wysiwyg-build/ — see that folder's README) is loaded lazily,
+// on first use, rather than at boot, since most sessions open the modal anyway
+// but shouldn't pay for it before they do.
+let notesEditorHandle = null;
+let notesEditorPromise = null;
+let notesEditorPendingValue = null;
+
+function ensureNotesEditor() {
+  if (notesEditorHandle) return notesEditorHandle;
+  if (!notesEditorPromise) {
+    notesEditorPromise = import("../vendor/milkdown.bundle.js")
+      .then(({ createEditor }) =>
+        createEditor({
+          root: document.getElementById("field-notes-editor"),
+          value: document.getElementById("field-notes").value,
+          onChange: (markdown) => {
+            document.getElementById("field-notes").value = markdown;
+          },
+        }),
+      )
+      .then((handle) => {
+        notesEditorHandle = handle;
+        if (notesEditorPendingValue !== null) {
+          handle.setMarkdown(notesEditorPendingValue, { silent: true });
+          notesEditorPendingValue = null;
+        }
+        return handle;
+      })
+      .catch((err) => {
+        notesEditorPromise = null; // allow a retry on the next modal open
+        console.error("Failed to load the Notes rich-text editor:", err);
+        // Fall back to the plain textarea so Notes is still editable.
+        document.getElementById("field-notes").classList.remove("hidden");
+        notify("Rich-text editor failed to load; falling back to plain text for Notes.", "error");
+      });
+  }
+  return notesEditorPromise;
+}
+
+// Mirrors a programmatic change to #field-notes (new/edit modal opening) into
+// the WYSIWYG view. Queues the value instead if the editor hasn't finished
+// loading yet (ensureNotesEditor already reads #field-notes.value as its
+// initial content in that case, so this only matters for a second call that
+// arrives before the first mount resolves).
+function syncNotesEditor(markdown) {
+  if (notesEditorHandle) {
+    notesEditorHandle.setMarkdown(markdown || "", { silent: true });
+  } else {
+    notesEditorPendingValue = markdown || "";
+    ensureNotesEditor();
+  }
+}
+
 async function openNewModal() {
   await Promise.all([
     populateFieldSuggestions("city"),
@@ -1486,6 +1546,7 @@ function clearForm() {
   document.getElementById("zotero-container").innerHTML = "";
   document.getElementById("archief-container").innerHTML = "";
   document.getElementById("relationships-container").innerHTML = "";
+  syncNotesEditor("");
 }
 
 function populateForm(r) {
@@ -1508,6 +1569,7 @@ function populateForm(r) {
   set("field-yod", r.yod);
   set("field-diedin", r.diedin);
   set("field-notes", r.notes);
+  syncNotesEditor(r.notes);
 
   // Update form labels based on entity type
   updateFieldLabelsForEntityType(r.entityType || "person");

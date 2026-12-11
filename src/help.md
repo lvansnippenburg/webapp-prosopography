@@ -155,7 +155,10 @@ Click the **"+ Insert reference…"** dropdown next to the comment field to pick
 Deletion is soft: the record is marked with a `deletedAt` timestamp and hidden from the main view. It remains on disk. Use **"Show Deleted"** in Settings to reveal deleted records.
 
 **Copying a Link:**
-When editing an existing record, click **🔗 Copy Link** in the modal header to copy a URL to your clipboard. Opening that URL loads the app and jumps straight to that record's edit form, the same as clicking it in the table — handy for sharing a specific record or bookmarking it. (Not shown when creating a new, unsaved entity.)
+When editing an existing record, click **🔗 Copy Link** in the modal header to copy a URL to your clipboard. Opening that URL loads the app and jumps straight to that record's edit form, the same as clicking it in the table — handy for sharing a specific record or bookmarking it. (Not shown when creating a new, unsaved entity.) Adding `&type=json` to that URL instead returns the record's raw JSON (e.g. for scripting), without opening the app.
+
+**Notes Field Formatting:**
+The **Opmerkingen / Notes** field supports Markdown, edited as rich text — type `**bold**`, `_italic_`, `# Heading`, `- list item`, etc. and it's formatted as you type, no preview step needed. The underlying text is still plain Markdown, so it exports and round-trips through Excel/JSON exactly as typed.
 
 **Filtering by Entity Type:**
 - Click entity type stat cards (Persons, Associations, Institutions, Companies)

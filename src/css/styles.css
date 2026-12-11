@@ -609,6 +609,147 @@ textarea {
     min-height: 70px;
 }
 
+/* ── Notes field — Milkdown rich-text (WYSIWYG) editor ─────────────────
+   Mounted over #field-notes (modal.js initNotesEditor()); that textarea
+   stays the actual form field, just hidden once Milkdown takes over. */
+
+.milkdown-editor {
+    border: 1px solid var(--light-grey);
+    border-radius: 4px;
+    background: var(--white);
+    min-height: 70px;
+    max-height: 320px;
+    overflow-y: auto;
+    padding: 7px 10px;
+    font-size: 13px;
+    color: var(--black);
+}
+
+.milkdown-editor:focus-within {
+    border-color: var(--ice-blue-dark);
+    box-shadow: 0 0 0 2px var(--ice-blue);
+}
+
+/* ---- ProseMirror base (mechanics, not look — vendored from @milkdown/prose) ---- */
+.milkdown-editor .ProseMirror {
+    position: relative;
+    word-wrap: break-word;
+    white-space: pre-wrap;
+    white-space: break-spaces;
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0;
+    outline: none;
+    min-height: 56px;
+}
+
+.milkdown-editor .ProseMirror li {
+    position: relative;
+}
+
+.milkdown-editor .ProseMirror-selectednode {
+    outline: 2px solid var(--ice-blue-dark);
+}
+
+.milkdown-editor .ProseMirror-gapcursor {
+    display: none;
+    pointer-events: none;
+    position: absolute;
+}
+
+.milkdown-editor .ProseMirror-gapcursor::after {
+    content: "";
+    display: block;
+    position: absolute;
+    top: -2px;
+    width: 20px;
+    border-top: 1px solid var(--black);
+    animation: ProseMirror-cursor-blink 1.1s steps(2, start) infinite;
+}
+
+.milkdown-editor .ProseMirror-focused .ProseMirror-gapcursor {
+    display: block;
+}
+
+@keyframes ProseMirror-cursor-blink {
+    to {
+        visibility: hidden;
+    }
+}
+
+/* ---- Typography ---- */
+.milkdown-editor h1,
+.milkdown-editor h2,
+.milkdown-editor h3 {
+    margin: 10px 0 4px;
+    color: var(--dark-grey);
+    line-height: 1.25;
+}
+
+.milkdown-editor h1 {
+    font-size: 1.3em;
+}
+
+.milkdown-editor h2 {
+    font-size: 1.15em;
+}
+
+.milkdown-editor h3 {
+    font-size: 1.05em;
+}
+
+.milkdown-editor p {
+    margin: 0 0 6px;
+}
+
+.milkdown-editor ul,
+.milkdown-editor ol {
+    margin: 0 0 6px;
+    padding-left: 22px;
+}
+
+.milkdown-editor blockquote {
+    margin: 0 0 6px;
+    padding-left: 10px;
+    border-left: 3px solid var(--ice-blue-mid);
+    color: var(--mid-grey);
+}
+
+.milkdown-editor code {
+    font-family: "SFMono-Regular", Consolas, Menlo, monospace;
+    font-size: 0.9em;
+    background: var(--pale-grey);
+    padding: 1px 4px;
+    border-radius: 3px;
+}
+
+.milkdown-editor pre {
+    margin: 0 0 6px;
+    padding: 8px 10px;
+    background: var(--pale-grey);
+    border-radius: 4px;
+    overflow-x: auto;
+}
+
+.milkdown-editor pre code {
+    background: none;
+    padding: 0;
+}
+
+.milkdown-editor a {
+    color: var(--ice-blue-dark);
+}
+
+.milkdown-editor table {
+    border-collapse: collapse;
+    margin: 0 0 6px;
+}
+
+.milkdown-editor th,
+.milkdown-editor td {
+    border: 1px solid var(--light-grey);
+    padding: 4px 8px;
+}
+
 /* ── Variations / Array fields ───────────────────────── */
 
 .array-field {

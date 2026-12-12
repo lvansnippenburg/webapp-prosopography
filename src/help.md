@@ -122,7 +122,7 @@ The database supports four types of entities:
 
 *Married to/Brother/Sister are bidirectional — the reciprocal is automatically created on the related record.*
 
-**Inferred siblings:** in the relationship **graph** view, two people who both have a "Child of" entry pointing at the same parent are connected by a dashed line, even without an explicit Brother/Sister entry on file — see "Inferred siblings" under Relationship Network below. If you *do* add an explicit Brother/Sister entry between two such people, that takes precedence and the dashed inferred link is suppressed for that pair.
+**Inferred siblings:** in the relationship **graph** view, two people who both have a "Child of" entry pointing at the same parent are connected by a thinner, fainter dashed line, even without an explicit Brother/Sister entry on file — see "Inferred siblings" under Relationship Network below. If you *do* add an explicit Brother/Sister entry between two such people, that takes precedence and the dashed inferred link is suppressed for that pair.
 
 **Organizational Relations (one-way):**
 - **Member of**: Person is a member of an Association
@@ -457,12 +457,20 @@ The graph view has a sidebar to switch between four sub-views:
 
 **🕸 Graph:** Interactive D3.js force-directed relationship graph.
 - Drag nodes to reposition
-- Scroll to zoom (0.5× – 3×)
-- Drag background to pan
+- Scroll to zoom; drag background to pan. The graph zooms to fit once the layout settles.
+- **Node size** reflects how many relationships an entity has — hubs stand out.
+- **Labels on demand:** names appear when you zoom in, for the hovered node and its neighbours, and for search matches (small graphs are always fully labelled).
+- **Ego network:** click a node to open its record; **double-click** it to show only its neighbourhood (1–3 hops, chosen in the bar at the top). **Show all** or **Esc** returns to the full graph.
+- **Timespan slider:** connected people who fall *outside* the selected window stay in the graph but are drawn faded with a dashed outline.
 - Click **📷 Save PNG** to export the graph
-- The layout toggle switches between **Force** (free-floating) and **Tree** (generations stacked by parent/child depth). In Tree mode, people within the same generation are ordered left-to-right by year of birth where that's known; people without a usable year drift toward the center.
-- Arrowheads show direction — "Child of" edges point from child to parent, "Member of" points from person to association, etc.
-- Siblings sharing a common parent on file are connected automatically (dashed line) even without an explicit Brother/Sister entry — see "Inferred siblings" above.
+- The layout toggle cycles **Force** (free-floating) → **Tree** (generations stacked by parent/child depth) → **3D**. In Tree mode, people within the same generation are ordered left-to-right by year of birth where that's known; people without a usable year drift toward the center.
+- **3D (time-cube):** the network floats in 3D with **height = year** (birth year, else first attested year), so generations stack upward through time and contemporaries share a level. Dashed planes mark the years; drag to rotate, right-drag to pan, scroll to zoom. A narrowed timespan slider shows as a translucent slab. Note that heights use *birth* year while the slider filters on *attested* years, so people inside the slab's filter can sit below it. People without any usable year float freely. Searching for a single match flies the camera to it.
+- **Line styles** show the kind of relationship (no arrowheads; the legend behind the filter button shows each style):
+  - solid blue — by marriage (Married)
+  - dashed blue — same generation (Brother, Sister)
+  - dotted blue — across generations (Child)
+  - dotted, in the legend colour — every other relationship (Member, Employed, Associate, Business, Friend, Neighbour, Other)
+- Siblings sharing a common parent on file are connected automatically (a thinner, fainter dashed blue line) even without an explicit Brother/Sister entry — see "Inferred siblings" above.
 
 **🗺 Map:** Entities aggregated onto places, drawn on an offline world map. Choose which field to map (city, origin, born in, died in); dot size reflects how many entities share a place. Choosing **City** maps every city in an entity's residence history — someone who lived in both Livorno and Pisa gets a dot at each. Click a dot to list its people. Place names that aren't in the gazetteer (`data/places.json`) — including ethnonyms like "Flemish" — are listed under **Unplaced**; add coordinates there to map them.
 

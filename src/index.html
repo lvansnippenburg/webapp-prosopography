@@ -833,6 +833,25 @@
                     </div>
                     <div id="relationship-graph-container" style="display: none">
                         <svg id="relationship-graph" width="100%" height="100%"></svg>
+                        <div id="relationship-graph-3d-wrap" style="display: none">
+                            <div id="relationship-graph-3d"></div>
+                            <svg id="relationship-graph-3d-overlay"></svg>
+                        </div>
+                        <div id="graph-ego-bar" class="graph-ego-bar hidden">
+                            <span>Ego network of <strong id="graph-ego-name"></strong></span>
+                            <label>
+                                Hops
+                                <select id="graph-ego-hops">
+                                    <option value="1">1</option>
+                                    <option value="2" selected>2</option>
+                                    <option value="3">3</option>
+                                </select>
+                            </label>
+                            <button class="btn-ghost btn-small" id="graph-ego-clear" title="Show the full graph (Esc)">
+                                Show all
+                            </button>
+                        </div>
+                        <div id="graph-hint" class="graph-hint"></div>
                     </div>
                     <div id="map-container" style="display: none">
                         <div class="map-controls">

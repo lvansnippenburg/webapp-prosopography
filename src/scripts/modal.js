@@ -501,7 +501,7 @@ async function showRelationshipNetwork() {
       : `Click to show ${type} relationships`;
 
     item.innerHTML = `
-      <div class="legend-color" style="background: ${RELATIONSHIP_COLORS[type]}"></div>
+      ${legendLineSample(type)}
       <span>${type.charAt(0).toUpperCase() + type.slice(1)}</span>
     `;
 
@@ -634,13 +634,10 @@ async function showRelationshipNetwork() {
     const btn = document.createElement("button");
     btn.id = "btn-layout-toggle";
     btn.className = "btn-ghost btn-small network-icon-btn";
-    btn.title = "Toggle Layout (Force/Tree)";
-    btn.innerHTML = "&#x2146;"; // Symbol for hierarchy/mapping
+    btn.title = "Layout (click to cycle Force → Tree → 3D)";
+    btn.innerHTML = GRAPH_LAYOUT_ICONS[graphLayoutMode];
     btn.style.display = "none"; // Hidden by default, shown when graph view is active
-    btn.onclick = () => {
-      graphLayoutMode = graphLayoutMode === "force" ? "tree" : "force";
-      renderRelationshipGraph();
-    };
+    btn.onclick = cycleGraphLayoutMode;
     viewBtns.appendChild(btn);
   }
 
@@ -715,522 +712,1051 @@ async function showRelationshipNetwork() {
   }
 }
 
-function saveGraphAsPNG() {
-  const svg = document.getElementById("relationship-graph");
-  const container = document.getElementById("relationship-graph-container");
+// ── Relationship graph ─────────────────────────────────────────────
+//
+// Three layouts share one data builder (buildRelationshipGraphData):
+//   "force" – D3 force layout in SVG
+//   "tree"  – SVG; generations on y, birth year on x
+//   "3d"    – WebGL "time-cube" (vendored 3d-force-graph, lazy-loaded): a 3D
+//             force layout whose vertical axis is pinned to each node's year
+//             (birth year, else first attested year), so generations and
+//             contemporaneous networks become visible as height. Rotate to
+//             see the depth.
+// Shared extras: node size by degree, labels on demand, ego-network mode
+// (double-click a node), and timespan-slider dimming of neighbours that fall
+// outside the selected window.
 
-  // Get the SVG dimensions
-  const width = svg.getAttribute("width") || container.clientWidth || 800;
-  const height = svg.getAttribute("height") || container.clientHeight || 600;
+const GRAPH_LAYOUT_MODES = ["force", "tree", "3d"];
+const GRAPH_LAYOUT_ICONS = { force: "&#x2146;", tree: "&#x2608;", "3d": "3D" };
+const GRAPH_LABEL_ZOOM = 1.5; // SVG zoom level from which every label shows
+const GRAPH_ALWAYS_LABEL_MAX_NODES = 25; // small graphs: always label everything
+const GRAPH_3D_LABEL_DISTANCE = 220; // 3D: label nodes closer than this to the camera
+const GRAPH_3D_MAX_LABELS = 150;
+const GRAPH_CLICK_DELAY_MS = 250; // wait this long so a double-click can cancel the single click
 
-  // Clone the SVG to avoid modifying the original
-  const svgClone = svg.cloneNode(true);
+let graphRenderToken = 0; // discards results of superseded async renders
+let graph3DFitKey = null; // last ego/mode state the 3D camera was fitted to
+let graph3DLibPromise = null;
+let graph3DOverlayRunning = false;
+let graph3DDrawOverlay = () => {}; // the active 3D view's per-frame overlay painter
 
-  // Add white background
-  const background = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-  background.setAttribute("width", "100%");
-  background.setAttribute("height", "100%");
-  background.setAttribute("fill", "white");
-  svgClone.insertBefore(background, svgClone.firstChild);
-
-  // Serialize the SVG
-  const serializer = new XMLSerializer();
-  const svgString = serializer.serializeToString(svgClone);
-
-  // Create a canvas
-  const canvas = document.createElement("canvas");
-  canvas.width = parseInt(width);
-  canvas.height = parseInt(height);
-  const ctx = canvas.getContext("2d");
-
-  // Create an image from the SVG
-  const img = new Image();
-  const svgBlob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
-  const url = URL.createObjectURL(svgBlob);
-
-  img.onload = () => {
-    // Draw white background
-    ctx.fillStyle = "white";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    // Draw the SVG
-    ctx.drawImage(img, 0, 0);
-    URL.revokeObjectURL(url);
-
-    // Convert to PNG and download
-    const pngUrl = canvas.toDataURL("image/png");
-    const downloadLink = document.createElement("a");
-    downloadLink.href = pngUrl;
-    downloadLink.download = `relationship-network-${new Date().toISOString().split("T")[0]}.png`;
-    document.body.appendChild(downloadLink);
-    downloadLink.click();
-    document.body.removeChild(downloadLink);
-
-    notify("Graph saved as PNG", "success");
-  };
-
-  img.onerror = () => {
-    URL.revokeObjectURL(url);
-    notify("Failed to save graph as PNG", "error");
-  };
-
-  img.src = url;
+function graphNodeIsOrganization(d) {
+  const entityType = d.entityType || "person";
+  return entityType === "association" || entityType === "institution" || entityType === "company";
 }
 
-// See https://d3js.org/getting-started
-function renderRelationshipGraph() {
-  const svg = d3.select("#relationship-graph");
-  const container = document.getElementById("relationship-graph-container");
-  const width = container.clientWidth || 800;
-  const height = container.clientHeight || 600;
+// Node fill color (mirrored by gephiNodeColor in data.js).
+function graphNodeColor(d) {
+  if (graphNodeIsOrganization(d)) return "#e8913a"; // Orange for organizations
+  if (d.gender === "F") return "#d87093"; // Pink for women
+  return "#5a9db5"; // Blue for men (default)
+}
 
-  svg.attr("width", width).attr("height", height);
-  svg.selectAll("*").remove(); // Clear previous graph
+// Edge line styles. Edges carry no labels or arrowheads, so the line itself
+// encodes the relationship — the legend (showRelationshipNetwork) draws the
+// same samples, so it doubles as the key:
+//   by marriage (married)               → solid blue
+//   same generation (brother/sister)    → dashed blue
+//   across generations (child)          → dotted blue
+//   every other type                    → dotted, in that type's legend colour
+const FAMILY_LINE_COLOR = "#4A6FA5";
+const GRAPH_LINE_DASH = "7,4";
+const GRAPH_LINE_DOT = "0.1,4.5"; // near-zero dashes + round caps render as dots
 
-  // Create main container group for zoom/pan
-  const g = svg.append("g");
+function graphLinkStyle(type) {
+  switch (type) {
+    case "married":
+      return { color: FAMILY_LINE_COLOR, dash: null };
+    case "sibling":
+    case "brother":
+    case "sister":
+      return { color: FAMILY_LINE_COLOR, dash: GRAPH_LINE_DASH };
+    case "child":
+      return { color: FAMILY_LINE_COLOR, dash: GRAPH_LINE_DOT };
+    default:
+      return { color: RELATIONSHIP_COLORS[type] || RELATIONSHIP_COLORS.other, dash: GRAPH_LINE_DOT };
+  }
+}
 
-  // Use currently filtered records from the view, but also get all records for lookups
-  Promise.all([
+function graphNodeHoverColor(d) {
+  if (graphNodeIsOrganization(d)) return "#c97a2e";
+  if (d.gender === "F") return "#c06080";
+  return "#4a8da8";
+}
+
+// Non-Livorno people and neighbours outside the timespan slider's window are
+// drawn faded rather than dropped, so the network around them stays legible.
+function graphNodeBaseOpacity(d) {
+  return (d.isLivorno ? 1 : 0.3) * (d.inTimespan ? 1 : 0.35);
+}
+
+function graphNodeMatches(d, q) {
+  return d.name.toLowerCase().includes(q) || d.details.toLowerCase().includes(q);
+}
+
+function graphLinkEndId(end) {
+  return typeof end === "string" ? end : end.id;
+}
+
+// Builds {nodes, links, egoNode} from the currently filtered records (falling
+// back to every non-deleted record), honouring the legend's active
+// relationship types and the ego-network selection.
+// Small SVG sample of a relationship type's graph line, for the legend.
+function legendLineSample(type) {
+  const { color, dash } = graphLinkStyle(type);
+  return `<svg class="legend-line" width="26" height="10" aria-hidden="true">
+    <line x1="3" y1="5" x2="23" y2="5" stroke="${color}" stroke-width="2.5"
+      stroke-linecap="round"${dash ? ` stroke-dasharray="${dash}"` : ""} />
+  </svg>`;
+}
+
+async function buildRelationshipGraphData() {
+  const [activeRecords, allRecords] = await Promise.all([
     Promise.resolve(
       filteredRecords.length > 0
         ? filteredRecords
         : apiGetAll().then((records) => records.filter((r) => !r.deletedAt)).catch(() => []),
     ),
     apiGetAll().catch(() => []),
-  ]).then(([activeRecords, allRecords]) => {
-    // Create a lookup map for all records by UUID
-    const recordLookup = new Map();
-    allRecords.forEach((r) => recordLookup.set(r.uuid, r));
+  ]);
 
-    // Build nodes and links
-    const nodes = [];
-    const links = [];
-    const nodeMap = new Map();
+  const recordLookup = new Map();
+  allRecords.forEach((r) => recordLookup.set(r.uuid, r));
 
-    // Get all relationship types (family, organizational, and other)
-    const allRelTypes = [
-      ...RELATIONSHIP_GROUPS.family,
-      ...RELATIONSHIP_GROUPS.organizational,
-      ...RELATIONSHIP_GROUPS.other,
-    ];
+  const timespanActive = timespanFilterIsActive();
+  const makeNode = (id, record, name) => {
+    const birthYear = parseYear(record?.yob);
+    const span = record ? recordYearSpan(record) : { first: null };
+    return {
+      id,
+      name: name || "",
+      details: record
+        ? `${record.patronymic || ""} ${record.yob ? `(${record.yob})` : ""}`.trim()
+        : "",
+      isLivorno: record ? recordResidesInLivorno(record) : false,
+      gender: record?.gender,
+      entityType: record?.entityType || "person",
+      birthYear,
+      year: birthYear !== null ? birthYear : span.first,
+      inTimespan:
+        !timespanActive || (record ? recordOverlapsYearRange(record, timespanFrom, timespanTo) : false),
+      degree: 0,
+    };
+  };
 
-    activeRecords.forEach((person) => {
-      const rels = person.relationships || [];
-      // Filter by active relationship types
-      const relevantRels = rels.filter(
-        (rel) => allRelTypes.includes(rel.type) && activeRelationshipTypes.has(rel.type),
+  let nodes = [];
+  let links = [];
+  const nodeMap = new Map();
+
+  const allRelTypes = [
+    ...RELATIONSHIP_GROUPS.family,
+    ...RELATIONSHIP_GROUPS.organizational,
+    ...RELATIONSHIP_GROUPS.other,
+  ];
+
+  activeRecords.forEach((person) => {
+    const relevantRels = (person.relationships || []).filter(
+      (rel) => allRelTypes.includes(rel.type) && activeRelationshipTypes.has(rel.type),
+    );
+    if (relevantRels.length === 0) return;
+
+    if (!nodeMap.has(person.uuid)) {
+      const node = makeNode(
+        person.uuid,
+        person,
+        `${person.firstname || ""} ${person.lastname || ""}`.trim(),
       );
-
-      if (relevantRels.length > 0) {
-        // Add source node if not exists
-        if (!nodeMap.has(person.uuid)) {
-          const isLivorno = recordResidesInLivorno(person);
-          const node = {
-            id: person.uuid,
-            name: `${person.firstname || ""} ${person.lastname || ""}`.trim(),
-            details: `${person.patronymic || ""} ${person.yob ? `(${person.yob})` : ""}`.trim(),
-            isLivorno: isLivorno,
-            gender: person.gender,
-            entityType: person.entityType || "person",
-            birthYear: parseYear(person.yob),
-          };
-          nodes.push(node);
-          nodeMap.set(person.uuid, node);
-        }
-
-        // Add links and target nodes
-        relevantRels.forEach((rel) => {
-          // Add target node if not exists
-          if (!nodeMap.has(rel.personUuid)) {
-            // Look up the original record to get city information
-            const relatedRecord = recordLookup.get(rel.personUuid);
-            const relatedIsLivorno = relatedRecord ? recordResidesInLivorno(relatedRecord) : false;
-            const targetNode = {
-              id: rel.personUuid,
-              name: rel.personName,
-              details: relatedRecord
-                ? `${relatedRecord.patronymic || ""} ${relatedRecord.yob ? `(${relatedRecord.yob})` : ""}`.trim()
-                : "",
-              isLivorno: relatedIsLivorno,
-              gender: relatedRecord?.gender,
-              entityType: relatedRecord?.entityType || "person",
-              birthYear: parseYear(relatedRecord?.yob),
-            };
-            nodes.push(targetNode);
-            nodeMap.set(rel.personUuid, targetNode);
-          }
-
-          // Simplify relationship types for graph display
-          let graphType = rel.type;
-          if (rel.type === "brother" || rel.type === "sister") {
-            graphType = "sibling";
-          }
-
-          // Add link
-          links.push({
-            source: person.uuid,
-            target: rel.personUuid,
-            type: graphType,
-            color: RELATIONSHIP_COLORS[graphType],
-          });
-        });
-      }
-    });
-
-    // Inferred sibling edges: two nodes whose "child" links point at the same
-    // parent are siblings even without an explicit brother/sister entry. Only
-    // drawn when the underlying data (child) and sibling coloring (brother or
-    // sister) are both currently toggled on in the legend, and only between
-    // nodes already present from other active relationships.
-    if (
-      activeRelationshipTypes.has("child") &&
-      (activeRelationshipTypes.has("brother") || activeRelationshipTypes.has("sister"))
-    ) {
-      const childrenByParent = new Map();
-      links.forEach((l) => {
-        if (l.type !== "child") return;
-        if (!childrenByParent.has(l.target)) childrenByParent.set(l.target, []);
-        childrenByParent.get(l.target).push(l.source);
-      });
-
-      const existingSiblingPairs = new Set();
-      links.forEach((l) => {
-        if (l.type !== "sibling") return;
-        existingSiblingPairs.add([l.source, l.target].sort().join("|"));
-      });
-
-      const addedPairs = new Set();
-      childrenByParent.forEach((childIds) => {
-        for (let i = 0; i < childIds.length; i++) {
-          for (let j = i + 1; j < childIds.length; j++) {
-            const pairKey = [childIds[i], childIds[j]].sort().join("|");
-            if (existingSiblingPairs.has(pairKey) || addedPairs.has(pairKey)) continue;
-            addedPairs.add(pairKey);
-            links.push({
-              source: childIds[i],
-              target: childIds[j],
-              type: "sibling",
-              color: RELATIONSHIP_COLORS.sibling,
-              inferred: true,
-            });
-          }
-        }
-      });
+      nodes.push(node);
+      nodeMap.set(person.uuid, node);
     }
 
+    relevantRels.forEach((rel) => {
+      if (!nodeMap.has(rel.personUuid)) {
+        const targetNode = makeNode(rel.personUuid, recordLookup.get(rel.personUuid), rel.personName);
+        nodes.push(targetNode);
+        nodeMap.set(rel.personUuid, targetNode);
+      }
+
+      // brother/sister collapse into one "sibling" edge type for display
+      const graphType = rel.type === "brother" || rel.type === "sister" ? "sibling" : rel.type;
+      links.push({
+        source: person.uuid,
+        target: rel.personUuid,
+        type: graphType,
+        ...graphLinkStyle(graphType),
+      });
+    });
+  });
+
+  // Inferred sibling edges: two nodes whose "child" links point at the same
+  // parent are siblings even without an explicit brother/sister entry. Only
+  // drawn when the underlying data (child) and sibling coloring (brother or
+  // sister) are both currently toggled on in the legend, and only between
+  // nodes already present from other active relationships.
+  if (
+    activeRelationshipTypes.has("child") &&
+    (activeRelationshipTypes.has("brother") || activeRelationshipTypes.has("sister"))
+  ) {
+    const childrenByParent = new Map();
+    links.forEach((l) => {
+      if (l.type !== "child") return;
+      if (!childrenByParent.has(l.target)) childrenByParent.set(l.target, []);
+      childrenByParent.get(l.target).push(l.source);
+    });
+
+    const existingSiblingPairs = new Set();
+    links.forEach((l) => {
+      if (l.type !== "sibling") return;
+      existingSiblingPairs.add([l.source, l.target].sort().join("|"));
+    });
+
+    const addedPairs = new Set();
+    childrenByParent.forEach((childIds) => {
+      for (let i = 0; i < childIds.length; i++) {
+        for (let j = i + 1; j < childIds.length; j++) {
+          const pairKey = [childIds[i], childIds[j]].sort().join("|");
+          if (existingSiblingPairs.has(pairKey) || addedPairs.has(pairKey)) continue;
+          addedPairs.add(pairKey);
+          links.push({
+            source: childIds[i],
+            target: childIds[j],
+            type: "sibling",
+            ...graphLinkStyle("sibling"),
+            inferred: true, // drawn thinner/fainter than an explicit sibling entry
+          });
+        }
+      }
+    });
+  }
+
+  // Node size by degree (counted over the full graph, before any ego
+  // filtering, so a hub keeps its size inside its own ego network).
+  links.forEach((l) => {
+    nodeMap.get(l.source).degree++;
+    nodeMap.get(l.target).degree++;
+  });
+  const maxDegree = d3.max(nodes, (n) => n.degree) || 1;
+  const radius = d3.scaleSqrt().domain([1, Math.max(2, maxDegree)]).range([12, 32]).clamp(true);
+  nodes.forEach((n) => (n.r = radius(Math.max(1, n.degree))));
+
+  // Ego network: keep only nodes within graphEgoHops of the chosen centre.
+  let egoNode = null;
+  if (graphEgoCenter && !nodeMap.has(graphEgoCenter)) graphEgoCenter = null; // filtered away
+  if (graphEgoCenter) {
+    const adjacency = new Map(nodes.map((n) => [n.id, []]));
+    links.forEach((l) => {
+      adjacency.get(l.source).push(l.target);
+      adjacency.get(l.target).push(l.source);
+    });
+    const reached = new Set([graphEgoCenter]);
+    let frontier = [graphEgoCenter];
+    for (let hop = 1; hop <= graphEgoHops && frontier.length; hop++) {
+      const next = [];
+      frontier.forEach((id) =>
+        adjacency.get(id).forEach((nb) => {
+          if (!reached.has(nb)) {
+            reached.add(nb);
+            next.push(nb);
+          }
+        }),
+      );
+      frontier = next;
+    }
+    nodes = nodes.filter((n) => reached.has(n.id));
+    links = links.filter((l) => reached.has(l.source) && reached.has(l.target));
+    egoNode = nodeMap.get(graphEgoCenter);
+  }
+
+  return { nodes, links, egoNode };
+}
+
+function enterEgoNetwork(uuid) {
+  graphEgoCenter = uuid;
+  graph3DFitKey = null; // refit the 3D camera to the new neighbourhood
+  renderRelationshipGraph();
+}
+
+function exitEgoNetwork() {
+  if (!graphEgoCenter) return;
+  graphEgoCenter = null;
+  graph3DFitKey = null;
+  renderRelationshipGraph();
+}
+
+function updateEgoBar(egoNode) {
+  const bar = document.getElementById("graph-ego-bar");
+  if (!bar) return;
+  bar.classList.toggle("hidden", !egoNode);
+  if (egoNode) {
+    document.getElementById("graph-ego-name").textContent = egoNode.name || "(unnamed)";
+    document.getElementById("graph-ego-hops").value = String(graphEgoHops);
+  }
+  const hint = document.getElementById("graph-hint");
+  if (hint) {
+    hint.textContent =
+      graphLayoutMode === "3d"
+        ? "Height = year (birth, else first attested) · drag to rotate · right-drag to pan · scroll to zoom · double-click a node for its ego network"
+        : "Scroll to zoom (labels appear when zoomed in) · double-click a node for its ego network";
+  }
+}
+
+function updateLayoutToggleButton() {
+  const layoutBtn = document.getElementById("btn-layout-toggle");
+  if (!layoutBtn) return;
+  layoutBtn.innerHTML = GRAPH_LAYOUT_ICONS[graphLayoutMode];
+  layoutBtn.classList.toggle("active", graphLayoutMode !== "force");
+  layoutBtn.title = `Layout: ${graphLayoutMode} (click to cycle Force → Tree → 3D)`;
+}
+
+function cycleGraphLayoutMode() {
+  const i = GRAPH_LAYOUT_MODES.indexOf(graphLayoutMode);
+  graphLayoutMode = GRAPH_LAYOUT_MODES[(i + 1) % GRAPH_LAYOUT_MODES.length];
+  graph3DFitKey = null;
+  renderRelationshipGraph();
+}
+
+// One-time wiring for the ego-network bar and its Escape shortcut.
+function setupGraphControls() {
+  const bar = document.getElementById("graph-ego-bar");
+  if (!bar || bar._wired) return;
+  bar._wired = true;
+  document.getElementById("graph-ego-clear").addEventListener("click", exitEgoNetwork);
+  document.getElementById("graph-ego-hops").addEventListener("change", (e) => {
+    graphEgoHops = parseInt(e.target.value, 10) || 2;
+    graph3DFitKey = null;
+    renderRelationshipGraph();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !graphEgoCenter) return;
+    if (document.querySelector(".modal-overlay:not(.hidden)")) return;
+    if (document.getElementById("relationship-graph-container").offsetParent === null) return;
+    exitEgoNetwork();
+  });
+}
+
+function renderRelationshipGraph() {
+  setupGraphControls();
+  updateLayoutToggleButton();
+  const token = ++graphRenderToken;
+
+  buildRelationshipGraphData()
+    .then((data) => {
+      if (token !== graphRenderToken) return;
+      updateEgoBar(data.egoNode);
+      const is3D = graphLayoutMode === "3d";
+      document.getElementById("relationship-graph").style.display = is3D ? "none" : "block";
+      document.getElementById("relationship-graph-3d-wrap").style.display = is3D ? "block" : "none";
+      if (is3D) return renderRelationshipGraph3D(data, token);
+      pauseGraph3D();
+      renderRelationshipGraph2D(data);
+    })
+    .catch((err) => {
+      console.error("Failed to render relationship graph:", err);
+      notify(`Failed to render graph: ${err.message}`, "error");
+    });
+}
+
+// Search box → highlight. Styles the input, then defers to whichever renderer
+// (2D or 3D) is active via graphViewHooks.
+function applyNetworkSearchHighlight(query) {
+  const networkSearchInput = document.getElementById("network-search-input");
+  if (networkSearchInput) {
+    const active = !!query.trim();
+    networkSearchInput.style.borderColor = active ? "var(--ice-blue-dark)" : "var(--light-grey)";
+    networkSearchInput.style.boxShadow = active ? "0 0 0 2px var(--ice-blue)" : "none";
+  }
+  if (graphViewHooks) graphViewHooks.applySearch(query);
+}
+
+// ── 2D (SVG) renderer: force + tree ────────────────────────────────
+
+// See https://d3js.org/getting-started
+function renderRelationshipGraph2D({ nodes, links, egoNode }) {
+  const svg = d3.select("#relationship-graph");
+  const container = document.getElementById("relationship-graph-container");
+  const width = container.clientWidth || 800;
+  const height = container.clientHeight || 600;
+
+  svg.attr("width", width).attr("height", height);
+  svg.selectAll("*").remove();
+  graphViewHooks = null;
+
+  if (nodes.length === 0) {
+    svg
+      .append("text")
+      .attr("x", width / 2)
+      .attr("y", height / 2)
+      .attr("text-anchor", "middle")
+      .attr("fill", "#999")
+      .text("No relationships in this category");
+    return;
+  }
+
+  const g = svg.append("g");
+
+  // Neighbour lookup for hover highlighting (ids, before D3 swaps them for objects)
+  const linkedByIndex = {};
+  links.forEach((d) => (linkedByIndex[`${d.source},${d.target}`] = 1));
+  const isConnected = (a, b) =>
+    linkedByIndex[`${a.id},${b.id}`] || linkedByIndex[`${b.id},${a.id}`] || a.id === b.id;
+
+  // Generation depths for the tree layout. "child" is stored one-way on the
+  // offspring's own record, pointing at the parent (source = child, target =
+  // parent), so the child is always one level deeper than its parent.
+  const depths = {};
+  nodes.forEach((n) => (depths[n.id] = 0));
+  for (let i = 0; i < 5; i++) {
+    links.forEach((l) => {
+      if (l.type !== "child") return;
+      const sId = graphLinkEndId(l.source);
+      const tId = graphLinkEndId(l.target);
+      depths[sId] = Math.max(depths[sId], depths[tId] + 1);
+    });
+  }
+
+  const familyTypes = [...RELATIONSHIP_GROUPS.family, "child", "sibling"];
+  const simulation = d3
+    .forceSimulation(nodes)
+    .force(
+      "link",
+      d3
+        .forceLink(links)
+        .id((d) => d.id)
+        .distance((d) => (familyTypes.includes(d.type) ? 80 : 180)),
+    )
+    .force("charge", d3.forceManyBody().strength(graphLayoutMode === "tree" ? -500 : -300))
+    .force("collision", d3.forceCollide().radius((d) => d.r + 30));
+
+  if (graphLayoutMode === "tree") {
+    // Within each generation band (y = depth), order nodes left-to-right by
+    // birth year when we have at least two distinct years to spread across;
+    // otherwise fall back to the plain center pull. Nodes with no parseable
+    // yob just drift toward the horizontal center instead of being dropped.
+    const knownYears = nodes.map((n) => n.birthYear).filter((y) => y !== null);
+    const minYear = knownYears.length ? d3.min(knownYears) : null;
+    const maxYear = knownYears.length ? d3.max(knownYears) : null;
+    let xForce;
+    if (knownYears.length >= 2 && minYear !== maxYear) {
+      const yearScale = d3.scaleLinear().domain([minYear, maxYear]).range([80, width - 80]);
+      xForce = d3
+        .forceX((d) => (d.birthYear !== null ? yearScale(d.birthYear) : width / 2))
+        .strength((d) => (d.birthYear !== null ? 0.4 : 0.05));
+    } else {
+      xForce = d3.forceX(width / 2).strength(0.1);
+    }
+    simulation
+      .force("y", d3.forceY((d) => depths[d.id] * 150 + 100).strength(1))
+      .force("x", xForce)
+      .force("center", null);
+  } else {
+    simulation.force("center", d3.forceCenter(width / 2, height / 2)).force("x", null).force("y", null);
+  }
+
+  // Line style per relationship type (graphLinkStyle) — no arrowheads.
+  const link = g
+    .append("g")
+    .selectAll("line")
+    .data(links)
+    .join("line")
+    .attr("stroke", (d) => d.color)
+    .attr("stroke-width", (d) => (d.inferred ? 1.5 : d.dash === GRAPH_LINE_DOT ? 2.5 : 2))
+    .attr("stroke-opacity", (d) => (d.inferred ? 0.45 : 0.8))
+    .attr("stroke-linecap", "round")
+    .attr("stroke-dasharray", (d) => d.dash);
+
+  const node = g
+    .append("g")
+    .selectAll("g")
+    .data(nodes)
+    .join("g")
+    .attr("class", "graph-node")
+    .call(d3.drag().on("start", dragstarted).on("drag", dragged).on("end", dragended));
+
+  const isEgo = (d) => egoNode && d.id === egoNode.id;
+
+  node
+    .append("circle")
+    .attr("r", (d) => d.r)
+    .attr("fill", graphNodeColor)
+    .attr("stroke", (d) => (isEgo(d) ? "#333" : d.inTimespan ? "#fff" : "#999"))
+    .attr("stroke-width", (d) => (isEgo(d) ? 4 : 2))
+    .attr("stroke-dasharray", (d) => (d.inTimespan ? null : "3,2"))
+    .attr("opacity", graphNodeBaseOpacity)
+    .style("cursor", "pointer");
+
+  node
+    .append("text")
+    .attr("class", "graph-label")
+    .text((d) => d.name)
+    .attr("x", 0)
+    .attr("y", (d) => -(d.r + 5))
+    .attr("text-anchor", "middle")
+    .attr("font-size", "11px")
+    .attr("font-weight", "600")
+    .attr("fill", "#333")
+    .attr("opacity", graphNodeBaseOpacity)
+    .style("pointer-events", "none");
+
+  node
+    .append("text")
+    .attr("class", "graph-label")
+    .text((d) => d.details)
+    .attr("x", 0)
+    .attr("y", (d) => d.r + 15)
+    .attr("text-anchor", "middle")
+    .attr("font-size", "9px")
+    .attr("fill", "#666")
+    .attr("opacity", graphNodeBaseOpacity)
+    .style("pointer-events", "none");
+
+  // Labels on demand: everything when zoomed in (or the graph is small),
+  // otherwise only the hovered node + neighbours, search matches and the
+  // ego-network centre.
+  let zoomK = 1;
+  let hovered = null;
+  let searchQuery = "";
+  let searchMatches = null;
+  const alwaysLabel = nodes.length <= GRAPH_ALWAYS_LABEL_MAX_NODES;
+  const labelVisible = (d) =>
+    alwaysLabel ||
+    zoomK >= GRAPH_LABEL_ZOOM ||
+    isEgo(d) ||
+    (hovered && isConnected(hovered, d)) ||
+    (searchMatches && searchMatches.has(d.id));
+  const refreshLabels = () =>
+    node.selectAll(".graph-label").style("display", (d) => (labelVisible(d) ? null : "none"));
+  refreshLabels();
+
+  function applySearch(query) {
+    const q = query.toLowerCase().trim();
+    searchQuery = q;
+    if (!q) {
+      searchMatches = null;
+      node.transition().duration(200).style("opacity", 1);
+      link.transition().duration(200).style("opacity", 0.6);
+      node.select("circle").transition().duration(200).attr("r", (d) => d.r);
+      refreshLabels();
+      return;
+    }
+    const matches = new Set(nodes.filter((d) => graphNodeMatches(d, q)).map((d) => d.id));
+    searchMatches = matches;
+    node.transition().duration(200).style("opacity", (d) => (matches.has(d.id) ? 1 : 0.1));
+    link
+      .transition()
+      .duration(200)
+      .style("opacity", (l) => (matches.has(l.source.id) || matches.has(l.target.id) ? 1 : 0.1));
+    node
+      .select("circle")
+      .transition()
+      .duration(200)
+      .attr("r", (d) => (matches.has(d.id) ? d.r + 5 : d.r));
+    refreshLabels();
+  }
+  graphViewHooks = { applySearch };
+
+  let isDragging = false;
+  let clickTimer = null;
+
+  node
+    .on("mouseover", function (event, d) {
+      hovered = d;
+      refreshLabels();
+      d3.select(this).select("circle").transition().duration(200).attr("r", d.r + 5).attr("fill", graphNodeHoverColor(d));
+      node.transition().duration(200).style("opacity", (o) => (isConnected(d, o) ? 1 : 0.1));
+      link
+        .transition()
+        .duration(200)
+        .style("opacity", (o) => (o.source.id === d.id || o.target.id === d.id ? 1 : 0.1));
+    })
+    .on("mouseout", function (event, d) {
+      hovered = null;
+      d3.select(this).select("circle").transition().duration(200).attr("r", d.r).attr("fill", graphNodeColor(d));
+      applySearch(searchQuery); // restores either the search highlight or the plain view
+    })
+    .on("click", function (event, d) {
+      if (isDragging) {
+        isDragging = false;
+        return;
+      }
+      // Delay so a double-click (ego network) can cancel opening the record.
+      clearTimeout(clickTimer);
+      clickTimer = setTimeout(() => openEditModal(d.id), GRAPH_CLICK_DELAY_MS);
+    })
+    .on("dblclick", function (event, d) {
+      event.stopPropagation(); // keep d3.zoom's dblclick-to-zoom out of it
+      event.preventDefault();
+      clearTimeout(clickTimer);
+      enterEgoNetwork(d.id);
+    });
+
+  simulation.on("tick", () => {
+    link
+      .attr("x1", (d) => d.source.x)
+      .attr("y1", (d) => d.source.y)
+      .attr("x2", (d) => d.target.x)
+      .attr("y2", (d) => d.target.y);
+    node.attr("transform", (d) => `translate(${d.x},${d.y})`);
+  });
+
+  function dragstarted(event) {
+    isDragging = false;
+    if (!event.active) simulation.alphaTarget(0.3).restart();
+    event.subject.fx = event.subject.x;
+    event.subject.fy = event.subject.y;
+  }
+
+  function dragged(event) {
+    isDragging = true;
+    event.subject.fx = event.x;
+    event.subject.fy = event.y;
+  }
+
+  function dragended(event) {
+    if (!event.active) simulation.alphaTarget(0);
+    event.subject.fx = null;
+    event.subject.fy = null;
+  }
+
+  let userMovedView = false;
+  const zoom = d3
+    .zoom()
+    .scaleExtent([0.05, 4])
+    .on("zoom", (event) => {
+      if (event.sourceEvent) userMovedView = true; // wheel/drag, not our own fit
+      g.attr("transform", event.transform);
+      const wasZoomedIn = zoomK >= GRAPH_LABEL_ZOOM;
+      zoomK = event.transform.k;
+      if (wasZoomedIn !== zoomK >= GRAPH_LABEL_ZOOM) refreshLabels();
+    });
+  svg.call(zoom);
+
+  // Fit the whole layout into view once it settles (large networks spread
+  // far beyond the viewport), unless the user has already zoomed or panned.
+  let fitted = false;
+  simulation.on("end", () => {
+    if (fitted || userMovedView) return; // once per render; "end" refires after every drag
+    fitted = true;
+    const pad = 40;
+    const x0 = d3.min(nodes, (d) => d.x - d.r) - pad;
+    const x1 = d3.max(nodes, (d) => d.x + d.r) + pad;
+    const y0 = d3.min(nodes, (d) => d.y - d.r - 20) - pad;
+    const y1 = d3.max(nodes, (d) => d.y + d.r + 20) + pad;
+    const k = Math.min(1.5, width / (x1 - x0), height / (y1 - y0));
+    const t = d3.zoomIdentity
+      .translate(width / 2, height / 2)
+      .scale(k)
+      .translate(-(x0 + x1) / 2, -(y0 + y1) / 2);
+    svg.transition().duration(600).call(zoom.transform, t);
+  });
+
+  const networkSearchInput = document.getElementById("network-search-input");
+  if (networkSearchInput && networkSearchInput.value) {
+    applyNetworkSearchHighlight(networkSearchInput.value);
+  }
+}
+
+// ── 3D (WebGL) renderer: time-cube ─────────────────────────────────
+
+// Loads the vendored 3d-force-graph UMD bundle (~1.5 MB, includes three.js)
+// on first use only, so the page doesn't pay for it unless 3D is opened.
+function loadGraph3DLib() {
+  if (window.ForceGraph3D) return Promise.resolve(window.ForceGraph3D);
+  if (!graph3DLibPromise) {
+    graph3DLibPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "vendor/3d-force-graph.min.js";
+      script.onload = () => resolve(window.ForceGraph3D);
+      script.onerror = () => {
+        graph3DLibPromise = null; // allow a retry
+        script.remove();
+        reject(new Error("could not load vendor/3d-force-graph.min.js"));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return graph3DLibPromise;
+}
+
+function pauseGraph3D() {
+  graph3DOverlayRunning = false;
+  if (graph3DInstance) graph3DInstance.pauseAnimation();
+}
+
+function rgbaString(hex, alpha) {
+  const c = d3.color(hex);
+  c.opacity = alpha;
+  return c.toString();
+}
+
+async function renderRelationshipGraph3D({ nodes, links, egoNode }, token) {
+  let ForceGraph3D;
+  try {
+    ForceGraph3D = await loadGraph3DLib();
+  } catch (err) {
+    notify(`3D graph unavailable (${err.message}) — showing the 2D graph`, "error");
+    graphLayoutMode = "force";
+    renderRelationshipGraph();
+    return;
+  }
+  if (token !== graphRenderToken) return;
+
+  const wrap = document.getElementById("relationship-graph-3d-wrap");
+  const mount = document.getElementById("relationship-graph-3d");
+  const overlayEl = document.getElementById("relationship-graph-3d-overlay");
+  const width = wrap.clientWidth || 800;
+  const height = wrap.clientHeight || 600;
+
+  // One long-lived instance, reused across re-renders, so repeated filter
+  // changes never leak WebGL contexts.
+  if (!graph3DInstance) {
+    graph3DInstance = ForceGraph3D({
+      rendererConfig: { antialias: true, alpha: true, preserveDrawingBuffer: true },
+    })(mount)
+      .backgroundColor("#fafbfc")
+      .showNavInfo(false)
+      .nodeRelSize(1)
+      .nodeOpacity(0.95)
+      .nodeResolution(16)
+      .nodeLabel(() => "")
+      .linkLabel(() => "")
+      // WebGL lines can't be dashed/dotted, so links are drawn in the SVG
+      // overlay instead (still part of the force layout, just not rendered).
+      .linkVisibility(false)
+      .cooldownTime(4000); // settle (and fit the camera) within a few seconds
+  }
+  const fg = graph3DInstance;
+  fg.width(width).height(height).resumeAnimation();
+  d3.select(overlayEl).attr("width", width).attr("height", height);
+
+  // Vertical axis = time. Nodes with a year are pinned to their height
+  // (fy); nodes without one float wherever the force layout puts them.
+  const years = nodes.map((n) => n.year).filter((y) => y !== null);
+  const minYear = d3.min(years);
+  const maxYear = d3.max(years);
+  const halfHeight = Math.max(120, Math.min(400, nodes.length * 3));
+  const yearToY =
+    years.length >= 2 && minYear !== maxYear
+      ? d3.scaleLinear().domain([minYear, maxYear]).range([-halfHeight, halfHeight])
+      : null;
+  nodes.forEach((n) => {
+    n.fy = yearToY && n.year !== null ? yearToY(n.year) : undefined;
+  });
+
+  // Interaction state read by the accessors below.
+  let hovered = null;
+  let searchMatches = null;
+  let neighbourIds = new Set();
+  const adjacency = new Map(nodes.map((n) => [n.id, new Set()]));
+  links.forEach((l) => {
+    adjacency.get(graphLinkEndId(l.source)).add(graphLinkEndId(l.target));
+    adjacency.get(graphLinkEndId(l.target)).add(graphLinkEndId(l.source));
+  });
+  const highlightIds = () => {
+    if (hovered) return neighbourIds;
+    return searchMatches;
+  };
+  const isHighlightedLink = (l, ids) =>
+    ids && (ids.has(l.source.id ?? l.source) || ids.has(l.target.id ?? l.target)) &&
+    (!hovered || l.source.id === hovered.id || l.target.id === hovered.id);
+
+  const nodeColorFn = (d) => {
+    const ids = highlightIds();
+    const dim = ids && !ids.has(d.id) ? 0.12 : 1;
+    const base = hovered && d.id === hovered.id ? graphNodeHoverColor(d) : graphNodeColor(d);
+    return rgbaString(base, graphNodeBaseOpacity(d) * dim);
+  };
+  const refreshStyles = () => {
+    fg.nodeColor(nodeColorFn); // links restyle themselves in the per-frame overlay
+  };
+
+  let clickTimer = null;
+  let lastClick = { id: null, time: 0 };
+
+  fg.nodeVal((d) => Math.pow(d.r / 3, 3)) // sphere radius ∝ d.r (degree)
+    .nodeColor(nodeColorFn)
+    .onNodeHover((node) => {
+      hovered = node || null;
+      neighbourIds = node ? new Set([node.id, ...adjacency.get(node.id)]) : new Set();
+      mount.style.cursor = node ? "pointer" : "";
+      refreshStyles();
+    })
+    .onNodeClick((node) => {
+      const now = Date.now();
+      clearTimeout(clickTimer);
+      if (lastClick.id === node.id && now - lastClick.time < 350) {
+        lastClick = { id: null, time: 0 };
+        enterEgoNetwork(node.id);
+        return;
+      }
+      lastClick = { id: node.id, time: now };
+      clickTimer = setTimeout(() => openEditModal(node.id), GRAPH_CLICK_DELAY_MS + 100);
+    })
+    .graphData({ nodes, links });
+
+  fg.d3Force("link").distance((l) => {
+    const familyTypes = [...RELATIONSHIP_GROUPS.family, "child", "sibling"];
+    return familyTypes.includes(l.type) ? 30 : 70;
+  });
+  fg.d3Force("charge").strength(-60);
+  fg.d3ReheatSimulation();
+
+  // Fit the camera when the view first opens or the ego network changes —
+  // not on every filter/legend tweak, so the user's camera angle survives.
+  const fitKey = `${graphEgoCenter}|${graphEgoHops}`;
+  if (graph3DFitKey !== fitKey) {
+    graph3DFitKey = fitKey;
+    fg.onEngineStop(() => {
+      fg.onEngineStop(() => {});
+      fg.zoomToFit(600, 40);
+    });
+  }
+
+  function applySearch(query) {
+    const q = query.toLowerCase().trim();
+    searchMatches = q ? new Set(nodes.filter((d) => graphNodeMatches(d, q)).map((d) => d.id)) : null;
+    refreshStyles();
+    // A unique match: fly the camera to it.
+    if (searchMatches && searchMatches.size === 1) {
+      const n = nodes.find((d) => searchMatches.has(d.id));
+      if (n && Number.isFinite(n.x)) {
+        const distRatio = 1 + 120 / (Math.hypot(n.x, n.y, n.z) || 1);
+        fg.cameraPosition({ x: n.x * distRatio, y: n.y * distRatio, z: n.z * distRatio }, n, 1000);
+      }
+    }
+  }
+  graphViewHooks = { applySearch, savePNG: () => saveGraph3DAsPNG(overlayEl) };
+
+  const networkSearchInput = document.getElementById("network-search-input");
+  if (networkSearchInput && networkSearchInput.value) {
+    applyNetworkSearchHighlight(networkSearchInput.value);
+  }
+
+  // SVG overlay, redrawn every animation frame while the 3D view is visible:
+  // the time axis with year planes, the timespan slider's window as a
+  // translucent slab, and on-demand labels — all positioned by projecting 3D
+  // graph coordinates to the screen.
+  const overlay = d3.select(overlayEl);
+  overlay.selectAll("*").remove();
+  const planesG = overlay.append("g");
+  const slabG = overlay.append("g");
+  const linksG = overlay.append("g");
+  const axisG = overlay.append("g");
+  const labelsG = overlay.append("g");
+  const alwaysLabel = nodes.length <= GRAPH_ALWAYS_LABEL_MAX_NODES;
+  const yearTicks = yearToY ? yearToY.ticks(8).filter(Number.isInteger) : [];
+
+  function drawOverlay() {
     if (nodes.length === 0) {
-      svg
-        .append("text")
+      overlay
+        .selectAll("text.graph-empty")
+        .data([0])
+        .join("text")
+        .attr("class", "graph-empty")
         .attr("x", width / 2)
         .attr("y", height / 2)
         .attr("text-anchor", "middle")
+        .attr("font-family", "sans-serif")
         .attr("fill", "#999")
         .text("No relationships in this category");
       return;
     }
+    const placed = nodes.filter((n) => Number.isFinite(n.x));
+    if (!placed.length) return;
+    const pad = 20;
+    const minX = d3.min(placed, (n) => n.x) - pad;
+    const maxX = d3.max(placed, (n) => n.x) + pad;
+    const minZ = d3.min(placed, (n) => n.z) - pad;
+    const maxZ = d3.max(placed, (n) => n.z) + pad;
+    const project = (x, y, z) => fg.graph2ScreenCoords(x, y, z);
+    const planePoints = (y) =>
+      [
+        [minX, y, minZ],
+        [maxX, y, minZ],
+        [maxX, y, maxZ],
+        [minX, y, maxZ],
+      ]
+        .map(([x, yy, z]) => project(x, yy, z))
+        .map((p) => `${p.x},${p.y}`)
+        .join(" ");
 
-    // Create a lookup for highlighting neighbors
-    const linkedByIndex = {};
-    links.forEach(d => {
-      linkedByIndex[`${d.source},${d.target}`] = 1;
-    });
-    function isConnected(a, b) {
-      return linkedByIndex[`${a.id},${b.id}`] || linkedByIndex[`${b.id},${a.id}`] || a.id === b.id;
-    }
+    // Year planes + axis labels along the front-left vertical edge
+    planesG
+      .selectAll("polygon")
+      .data(yearTicks)
+      .join("polygon")
+      .attr("points", (t) => planePoints(yearToY(t)))
+      .attr("fill", "none")
+      .attr("stroke", "#c5ccd3")
+      .attr("stroke-width", 0.7)
+      .attr("stroke-dasharray", "3,3");
+    axisG
+      .selectAll("text")
+      .data(yearTicks)
+      .join("text")
+      .each(function (t) {
+        const p = project(minX, yearToY(t), maxZ);
+        d3.select(this).attr("x", p.x - 6).attr("y", p.y + 3);
+      })
+      .attr("text-anchor", "end")
+      .attr("font-size", "10px")
+      .attr("font-family", "sans-serif")
+      .attr("fill", "#7a8691")
+      .text((t) => t);
 
-    // Compute depths for hierarchical layout
-    const depths = {};
-    nodes.forEach(n => depths[n.id] = 0);
+    // Timespan slider window as a slab between its two year planes
+    const slab =
+      yearToY && timespanFilterIsActive()
+        ? [
+            yearToY(Math.max(minYear, Math.min(maxYear, timespanFrom))),
+            yearToY(Math.max(minYear, Math.min(maxYear, timespanTo))),
+          ]
+        : [];
+    slabG
+      .selectAll("polygon")
+      .data(slab)
+      .join("polygon")
+      .attr("points", (y) => planePoints(y))
+      .attr("fill", "rgba(90,157,181,0.10)")
+      .attr("stroke", "rgba(90,157,181,0.6)")
+      .attr("stroke-width", 1);
 
-    // Simple multi-pass depth calculation for family hierarchy.
-    // "child" is stored one-way on the offspring's own record, pointing at
-    // the parent (source = child, target = parent), so the child is always
-    // one level deeper than the parent it points to.
-    for (let i = 0; i < 5; i++) { // Max 5 generations deep for layout
-      links.forEach(l => {
-        const sId = typeof l.source === 'string' ? l.source : l.source.id;
-        const tId = typeof l.target === 'string' ? l.target : l.target.id;
-        const relType = l.type;
-
-        if (relType === 'child') {
-          depths[sId] = Math.max(depths[sId], depths[tId] + 1);
-        }
-      });
-    }
-
-    // Update toggle button appearance
-    const layoutBtn = document.getElementById("btn-layout-toggle");
-    if (layoutBtn) {
-      layoutBtn.innerHTML = graphLayoutMode === "force" ? "&#x2146;" : "&#x2608;";
-      layoutBtn.classList.toggle("active", graphLayoutMode === "tree");
-    }
-
-    // Create force simulation
-    const simulation = d3
-      .forceSimulation(nodes)
-      .force(
-        "link",
-        d3
-          .forceLink(links)
-          .id((d) => d.id)
-          .distance((d) => {
-            const isFamily = [...RELATIONSHIP_GROUPS.family, "child", "sibling"].includes(d.type);
-            return isFamily ? 80 : 180;
-          }),
-      )
-      .force("charge", d3.forceManyBody().strength(graphLayoutMode === "tree" ? -500 : -300))
-      .force("collision", d3.forceCollide().radius(50));
-
-    // Apply mode-specific forces
-    if (graphLayoutMode === "tree") {
-      // Within each generation band (y = depth), order nodes left-to-right by
-      // birth year when we have at least two distinct years to spread across;
-      // otherwise fall back to the plain center pull. Nodes with no parseable
-      // yob just drift toward the horizontal center instead of being dropped.
-      const knownYears = nodes.map((n) => n.birthYear).filter((y) => y !== null);
-      const minYear = knownYears.length ? d3.min(knownYears) : null;
-      const maxYear = knownYears.length ? d3.max(knownYears) : null;
-      let xForce;
-      if (knownYears.length >= 2 && minYear !== maxYear) {
-        const yearScale = d3.scaleLinear().domain([minYear, maxYear]).range([80, width - 80]);
-        xForce = d3
-          .forceX((d) => (d.birthYear !== null ? yearScale(d.birthYear) : width / 2))
-          .strength((d) => (d.birthYear !== null ? 0.4 : 0.05));
-      } else {
-        xForce = d3.forceX(width / 2).strength(0.1);
-      }
-
-      simulation
-        .force("y", d3.forceY(d => (depths[d.id] * 150) + 100).strength(1))
-        .force("x", xForce)
-        .force("center", null);
-    } else {
-      simulation
-        .force("center", d3.forceCenter(width / 2, height / 2))
-        .force("x", null)
-        .force("y", null);
-    }
-
-    // Create arrow markers for directed edges (in svg, not g)
-    svg
-      .append("defs")
-      .selectAll("marker")
-      .data(Object.keys(RELATIONSHIP_COLORS))
-      .join("marker")
-      .attr("id", (d) => `arrow-${d}`)
-      .attr("viewBox", "0 -5 10 10")
-      .attr("refX", 25)
-      .attr("refY", 0)
-      .attr("markerWidth", 6)
-      .attr("markerHeight", 6)
-      .attr("orient", "auto")
-      .append("path")
-      .attr("fill", (d) => RELATIONSHIP_COLORS[d])
-      .attr("d", "M0,-5L10,0L0,5");
-
-    // Create links
-    const link = g
-      .append("g")
+    // Links, styled per relationship type (graphLinkStyle)
+    const ids = highlightIds();
+    linksG
       .selectAll("line")
       .data(links)
       .join("line")
-      .attr("stroke", (d) => d.color)
-      .attr("stroke-width", 2)
-      .attr("stroke-opacity", 0.6)
-      .attr("stroke-dasharray", (d) => (d.inferred ? "4,3" : null))
-      .attr("marker-end", (d) => `url(#arrow-${d.type})`);
-    networkGraphLinkSelection = link; // Store for external access
+      .each(function (l) {
+        if (!Number.isFinite(l.source.x) || !Number.isFinite(l.target.x)) return;
+        const a = project(l.source.x, l.source.y, l.source.z);
+        const b = project(l.target.x, l.target.y, l.target.z);
+        d3.select(this).attr("x1", a.x).attr("y1", a.y).attr("x2", b.x).attr("y2", b.y);
+      })
+      .attr("stroke", (l) => l.color)
+      .attr("stroke-width", (l) =>
+        ids && isHighlightedLink(l, ids) ? 2.5 : l.inferred ? 1 : l.dash === GRAPH_LINE_DOT ? 2 : 1.6,
+      )
+      .attr("stroke-linecap", "round")
+      .attr("stroke-dasharray", (l) => l.dash)
+      .attr("stroke-opacity", (l) =>
+        ids ? (isHighlightedLink(l, ids) ? 0.95 : 0.06) : l.inferred ? 0.35 : 0.75,
+      );
 
-    // Create nodes
-    const node = g
-      .append("g")
-      .selectAll("g")
-      .data(nodes)
-      .join("g")
-      .attr("class", "graph-node") // Add a class for easier selection
-      .call(d3.drag().on("start", dragstarted).on("drag", dragged).on("end", dragended));
-
-    // Helper function to get node color based on entity type and gender
-    const getNodeColor = (d) => {
-      const entityType = d.entityType || "person";
-      if (
-        entityType === "association" ||
-        entityType === "institution" ||
-        entityType === "company"
-      ) {
-        return "#e8913a"; // Orange for organizations
-      }
-      // Person - check gender
-      if (d.gender === "F") {
-        return "#d87093"; // Pink for women
-      }
-      return "#5a9db5"; // Blue for men (default)
-    };
-    networkGraphNodesSelection = node; // Store for external access
-
-    // Add circles to nodes
-    node
-      .append("circle")
-      .attr("r", 20)
-      .attr("fill", (d) => getNodeColor(d))
-      .attr("stroke", "#fff")
-      .attr("stroke-width", 2)
-      .attr("opacity", (d) => (d.isLivorno ? 1 : 0.3))
-      .style("cursor", "pointer");
-
-    // Add labels to nodes
-    node
-      .append("text")
-      .text((d) => d.name)
-      .attr("x", 0)
-      .attr("y", -25)
+    // Labels on demand
+    const cam = fg.camera().position;
+    const labelled = placed
+      .filter(
+        (n) =>
+          alwaysLabel ||
+          (egoNode && n.id === egoNode.id) ||
+          (ids && ids.has(n.id)) ||
+          Math.hypot(cam.x - n.x, cam.y - n.y, cam.z - n.z) < GRAPH_3D_LABEL_DISTANCE,
+      )
+      .slice(0, GRAPH_3D_MAX_LABELS);
+    labelsG
+      .selectAll("text")
+      .data(labelled, (n) => n.id)
+      .join("text")
+      .each(function (n) {
+        const p = project(n.x, n.y + n.r / 3 + 2, n.z);
+        d3.select(this).attr("x", p.x).attr("y", p.y - 4);
+      })
       .attr("text-anchor", "middle")
       .attr("font-size", "11px")
       .attr("font-weight", "600")
+      .attr("font-family", "sans-serif")
       .attr("fill", "#333")
-      .attr("opacity", (d) => (d.isLivorno ? 1 : 0.3))
-      .style("pointer-events", "none");
+      .attr("stroke", "#fafbfc")
+      .attr("stroke-width", 3)
+      .attr("paint-order", "stroke")
+      .attr("opacity", (n) => graphNodeBaseOpacity(n) * (ids && !ids.has(n.id) ? 0.3 : 1))
+      .text((n) => n.name);
+  }
 
-    // Add details to nodes
-    node
-      .append("text")
-      .text((d) => d.details)
-      .attr("x", 0)
-      .attr("y", 35)
-      .attr("text-anchor", "middle")
-      .attr("font-size", "9px")
-      .attr("fill", "#666")
-      .attr("opacity", (d) => (d.isLivorno ? 1 : 0.3))
-      .style("pointer-events", "none");
-
-    // Helper function to get hover color based on entity type and gender
-    const getNodeHoverColor = (d) => {
-      const entityType = d.entityType || "person";
-      if (
-        entityType === "association" ||
-        entityType === "institution" ||
-        entityType === "company"
-      ) {
-        return "#c97a2e"; // Darker orange for organizations
+  if (!graph3DOverlayRunning) {
+    graph3DOverlayRunning = true;
+    const loop = () => {
+      if (!graph3DOverlayRunning || wrap.offsetParent === null) {
+        // View hidden (another sub-view or the table): stop rendering too.
+        // renderRelationshipGraph() resumes both when the graph is reopened.
+        pauseGraph3D();
+        return;
       }
-      if (d.gender === "F") {
-        return "#c06080"; // Darker pink for women
-      }
-      return "#4a8da8"; // Darker blue for men (default)
+      graph3DDrawOverlay();
+      requestAnimationFrame(loop);
     };
+    requestAnimationFrame(loop);
+  }
+  graph3DDrawOverlay = drawOverlay;
+}
 
-    // Add hover effects
-    node
-      .on("mouseover", function (event, d) {
-        d3.select(this).select("circle").transition().duration(200).attr("r", 25).attr("fill", getNodeHoverColor(d));
+// ── PNG export ─────────────────────────────────────────────────────
 
-        // Dim unrelated elements
-        node.transition().duration(200).style("opacity", o => isConnected(d, o) ? 1 : 0.1);
-        link.transition().duration(200).style("opacity", o => (o.source.id === d.id || o.target.id === d.id) ? 1 : 0.1);
-      })
-      .on("mouseout", function (event, d) {
-        d3.select(this).select("circle").transition().duration(200).attr("r", 20).attr("fill", getNodeColor(d));
+function downloadCanvasAsPNG(canvas) {
+  const downloadLink = document.createElement("a");
+  downloadLink.href = canvas.toDataURL("image/png");
+  downloadLink.download = `relationship-network-${new Date().toISOString().split("T")[0]}.png`;
+  document.body.appendChild(downloadLink);
+  downloadLink.click();
+  document.body.removeChild(downloadLink);
+  notify("Graph saved as PNG", "success");
+}
 
-        // Reset opacity
-        node.transition().duration(200).style("opacity", 1);
-        link.transition().duration(200).style("opacity", 0.6);
-      })
-      .on("click", function (event, d) {
-        // Only handle click if not dragging
-        if (isDragging) {
-          isDragging = false;
-          return;
-        }
-        openEditModal(d.id);
-      });
-
-    // Update positions on tick
-    simulation.on("tick", () => {
-      link
-        .attr("x1", (d) => d.source.x)
-        .attr("y1", (d) => d.source.y)
-        .attr("x2", (d) => d.target.x)
-        .attr("y2", (d) => d.target.y);
-
-      node.attr("transform", (d) => `translate(${d.x},${d.y})`);
-    });
-
-    // Track if dragging occurred to prevent click after drag
-    let isDragging = false;
-
-    // Drag functions
-    function dragstarted(event) {
-      isDragging = false;
-      if (!event.active) simulation.alphaTarget(0.3).restart();
-      event.subject.fx = event.subject.x;
-      event.subject.fy = event.subject.y;
-    }
-
-    function dragged(event) {
-      isDragging = true;
-      event.subject.fx = event.x;
-      event.subject.fy = event.y;
-    }
-
-    function dragended(event) {
-      if (!event.active) simulation.alphaTarget(0);
-      event.subject.fx = null;
-      event.subject.fy = null;
-    }
-
-    // Add zoom behavior
-    const zoom = d3.zoom().scaleExtent([0.5, 3]).on("zoom", zoomed);
-
-    svg.call(zoom);
-
-    function zoomed(event) {
-      g.attr("transform", event.transform);
-    }
-
-    // Apply initial search highlight if there's a query
-    const networkSearchInput = document.getElementById("network-search-input");
-    if (networkSearchInput && networkSearchInput.value) {
-      applyNetworkSearchHighlight(networkSearchInput.value);
-    }
+// Draws an SVG element onto a 2D canvas context, scaled to (w, h).
+function drawSvgOnCanvas(svgEl, ctx, w, h) {
+  return new Promise((resolve, reject) => {
+    const svgString = new XMLSerializer().serializeToString(svgEl);
+    const url = URL.createObjectURL(new Blob([svgString], { type: "image/svg+xml;charset=utf-8" }));
+    const img = new Image();
+    img.onload = () => {
+      ctx.drawImage(img, 0, 0, w, h);
+      URL.revokeObjectURL(url);
+      resolve();
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("could not render SVG"));
+    };
+    img.src = url;
   });
 }
 
-function applyNetworkSearchHighlight(query) {
-  const q = query.toLowerCase().trim();
-  const networkSearchInput = document.getElementById("network-search-input");
-
-  if (!networkGraphNodesSelection || !networkGraphLinkSelection) return;
-
-  if (!q) {
-    // Reset all opacities if query is empty
-    networkGraphNodesSelection.transition().duration(200).style("opacity", 1);
-    networkGraphLinkSelection.transition().duration(200).style("opacity", 0.6);
-    networkGraphNodesSelection.selectAll("circle").transition().duration(200).attr("r", 20);
-    networkSearchInput.style.borderColor = "var(--light-grey)";
-    networkSearchInput.style.boxShadow = "none";
+function saveGraphAsPNG() {
+  if (graphLayoutMode === "3d" && graphViewHooks && graphViewHooks.savePNG) {
+    graphViewHooks.savePNG();
     return;
   }
+  const svg = document.getElementById("relationship-graph");
+  const container = document.getElementById("relationship-graph-container");
+  const width = parseInt(svg.getAttribute("width") || container.clientWidth || 800, 10);
+  const height = parseInt(svg.getAttribute("height") || container.clientHeight || 600, 10);
 
-  networkSearchInput.style.borderColor = "var(--ice-blue-dark)";
-  networkSearchInput.style.boxShadow = "0 0 0 2px var(--ice-blue)";
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "white";
+  ctx.fillRect(0, 0, width, height);
 
-  // Dim all elements first
-  networkGraphNodesSelection.transition().duration(200).style("opacity", 0.1);
-  networkGraphLinkSelection.transition().duration(200).style("opacity", 0.1);
+  drawSvgOnCanvas(svg, ctx, width, height)
+    .then(() => downloadCanvasAsPNG(canvas))
+    .catch(() => notify("Failed to save graph as PNG", "error"));
+}
 
-  // Highlight matching nodes and their direct neighbors
-  networkGraphNodesSelection.each(function (d) {
-    const nameMatch = d.name.toLowerCase().includes(q);
-    const detailsMatch = d.details.toLowerCase().includes(q);
-    if (nameMatch || detailsMatch) {
-      d3.select(this).transition().duration(200).style("opacity", 1);
-      networkGraphLinkSelection.filter(l => l.source.id === d.id || l.target.id === d.id)
-        .transition().duration(200).style("opacity", 1);
-      // Optionally make the matching node slightly larger
-      d3.select(this).select("circle").transition().duration(200).attr("r", 25);
-    }
-  });
+// WebGL canvas (needs preserveDrawingBuffer, set at creation) + the SVG
+// overlay with year planes and labels, composited at the canvas's pixel size.
+function saveGraph3DAsPNG(overlayEl) {
+  const glCanvas = graph3DInstance.renderer().domElement;
+  const canvas = document.createElement("canvas");
+  canvas.width = glCanvas.width;
+  canvas.height = glCanvas.height;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "white";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(glCanvas, 0, 0);
+  drawSvgOnCanvas(overlayEl, ctx, canvas.width, canvas.height)
+    .then(() => downloadCanvasAsPNG(canvas))
+    .catch(() => notify("Failed to save graph as PNG", "error"));
 }
 
 function getReciprocalRelationType(type) {

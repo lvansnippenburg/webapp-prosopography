@@ -933,6 +933,11 @@ input.ref-reference {
     transition: opacity 0.2s ease;
 }
 
+/* Line-style sample (solid / dashed / dotted) matching the graph's edges */
+.legend-line {
+    flex-shrink: 0;
+}
+
 .legend-item:hover {
     transform: scale(1.05);
     transition: transform 0.1s ease;
@@ -1197,6 +1202,67 @@ hr {
     flex: 1;
     overflow: hidden;
     min-height: 0;
+    position: relative;
+}
+
+/* 3D time-cube graph: WebGL canvas with an SVG overlay (year planes, slab,
+   labels) on top that never intercepts the mouse. */
+#relationship-graph-3d-wrap {
+    position: absolute;
+    inset: 0;
+}
+
+#relationship-graph-3d,
+#relationship-graph-3d-overlay {
+    position: absolute;
+    inset: 0;
+}
+
+#relationship-graph-3d-overlay {
+    pointer-events: none;
+}
+
+.graph-ego-bar {
+    position: absolute;
+    top: 8px;
+    left: 12px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 10px;
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid var(--light-grey);
+    border-radius: 4px;
+    font-size: 12px;
+    z-index: 2;
+}
+
+.graph-ego-bar label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-weight: normal;
+}
+
+.graph-ego-bar select {
+    width: auto;
+    min-width: 52px;
+    padding: 2px 6px;
+}
+
+.graph-ego-bar.hidden {
+    display: none;
+}
+
+.graph-hint {
+    position: absolute;
+    bottom: 6px;
+    left: 12px;
+    font-size: 11px;
+    color: var(--mid-grey);
+    pointer-events: none;
+    z-index: 2;
 }
 
 /* Smooth transition for graph elements during layout changes */

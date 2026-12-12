@@ -218,6 +218,11 @@ class Handler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         """Inject CORS headers into every response, including static files and errors."""
+        # Always revalidate. The front-end is several classic scripts sharing one
+        # global scope; without this, browsers (Safari especially) heuristically
+        # cache them and can run a stale core.js next to a fresh modal.js.
+        # Unchanged files still come back as cheap 304s via Last-Modified.
+        self.send_header("Cache-Control", "no-cache")
         origin = self._cors_origin()
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)

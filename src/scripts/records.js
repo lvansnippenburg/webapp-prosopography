@@ -649,7 +649,7 @@ function renderTable(records) {
 
   if (!records.length) {
     tbody.innerHTML =
-      '<tr><td colspan="10" style="text-align:center;padding:30px;color:#999;">No records found</td></tr>';
+      '<tr><td colspan="11" style="text-align:center;padding:30px;color:#999;">No records found</td></tr>';
     return;
   }
 
@@ -693,6 +693,7 @@ function renderTable(records) {
     tr.innerHTML = `
             <td>${entityIcon}${cityLabel}</td>
             <td class="origin-flags" title="${escapeHtml(r.origin)}">${originFlagsLabel}</td>
+            <td class="religion-cell" title="${escapeHtml(r.religion)}">${religionIcon(r.religion)}</td>
             <td>${escapeHtml(r.lastname)}${lnVars}</td>
             <td>${fullFirstname}${fnVars}</td>
             <td>${escapeHtml(r.profession)}</td>

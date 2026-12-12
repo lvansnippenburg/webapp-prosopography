@@ -717,14 +717,13 @@ async function showRelationshipNetwork() {
 // Three layouts share one data builder (buildRelationshipGraphData):
 //   "force" – D3 force layout in SVG
 //   "tree"  – SVG; generations on y, birth year on x
-//   "3d"    – WebGL "time-cube" (vendored 3d-force-graph, lazy-loaded): a 3D
-//             force layout whose vertical axis is pinned to each node's year
-//             (birth year, else first attested year), so generations and
-//             contemporaneous networks become visible as height. Rotate to
-//             see the depth.
+//   "3d"    – WebGL (vendored 3d-force-graph, lazy-loaded), modelled on
+//             humd-editor's 3D graph: a free 3D force layout with orbit
+//             controls, plus an optional "Time axis" that pins each node's
+//             height to its year (see renderRelationshipGraph3D).
 // Shared extras: node size by degree, labels on demand, ego-network mode
-// (double-click a node), and timespan-slider dimming of neighbours that fall
-// outside the selected window.
+// (double-click a node in 2D, shift-double-click in 3D), and timespan-slider
+// dimming of neighbours that fall outside the selected window.
 
 const GRAPH_LAYOUT_MODES = ["force", "tree", "3d"];
 const GRAPH_LAYOUT_ICONS = { force: "&#x2146;", tree: "&#x2608;", "3d": "3D" };
@@ -735,10 +734,9 @@ const GRAPH_3D_MAX_LABELS = 150;
 const GRAPH_CLICK_DELAY_MS = 250; // wait this long so a double-click can cancel the single click
 
 let graphRenderToken = 0; // discards results of superseded async renders
-let graph3DFitKey = null; // last ego/mode state the 3D camera was fitted to
 let graph3DLibPromise = null;
-let graph3DOverlayRunning = false;
-let graph3DDrawOverlay = () => {}; // the active 3D view's per-frame overlay painter
+let graph3DDrawing = null; // {stop, camera, fit, zoomBy, setRotate} of the live 3D view
+let graph3DCameraKey = null; // ego/time-axis state the live 3D camera belongs to
 
 function graphNodeIsOrganization(d) {
   const entityType = d.entityType || "person";
@@ -972,14 +970,14 @@ async function buildRelationshipGraphData() {
 
 function enterEgoNetwork(uuid) {
   graphEgoCenter = uuid;
-  graph3DFitKey = null; // refit the 3D camera to the new neighbourhood
+  graph3DCameraKey = null; // refit the 3D camera to the new neighbourhood
   renderRelationshipGraph();
 }
 
 function exitEgoNetwork() {
   if (!graphEgoCenter) return;
   graphEgoCenter = null;
-  graph3DFitKey = null;
+  graph3DCameraKey = null;
   renderRelationshipGraph();
 }
 
@@ -995,7 +993,7 @@ function updateEgoBar(egoNode) {
   if (hint) {
     hint.textContent =
       graphLayoutMode === "3d"
-        ? "Height = year (birth, else first attested) · drag to rotate · right-drag to pan · scroll to zoom · double-click a node for its ego network"
+        ? `${graph3DTimeAxis ? "Height = year (birth, else first attested) · " : ""}Click a node to fly to it · double-click or ⌘-click to open · shift-double-click for its ego network · drag to rotate · right-drag to pan · scroll to zoom`
         : "Scroll to zoom (labels appear when zoomed in) · double-click a node for its ego network";
   }
 }
@@ -1011,7 +1009,8 @@ function updateLayoutToggleButton() {
 function cycleGraphLayoutMode() {
   const i = GRAPH_LAYOUT_MODES.indexOf(graphLayoutMode);
   graphLayoutMode = GRAPH_LAYOUT_MODES[(i + 1) % GRAPH_LAYOUT_MODES.length];
-  graph3DFitKey = null;
+  saveGraphViewPrefs();
+  graph3DCameraKey = null;
   renderRelationshipGraph();
 }
 
@@ -1023,7 +1022,7 @@ function setupGraphControls() {
   document.getElementById("graph-ego-clear").addEventListener("click", exitEgoNetwork);
   document.getElementById("graph-ego-hops").addEventListener("change", (e) => {
     graphEgoHops = parseInt(e.target.value, 10) || 2;
-    graph3DFitKey = null;
+    graph3DCameraKey = null;
     renderRelationshipGraph();
   });
   document.addEventListener("keydown", (e) => {
@@ -1036,7 +1035,9 @@ function setupGraphControls() {
 
 function renderRelationshipGraph() {
   setupGraphControls();
+  setupGraph3DToolbar();
   updateLayoutToggleButton();
+  updateGraph3DToolbar();
   const token = ++graphRenderToken;
 
   buildRelationshipGraphData()
@@ -1047,7 +1048,7 @@ function renderRelationshipGraph() {
       document.getElementById("relationship-graph").style.display = is3D ? "none" : "block";
       document.getElementById("relationship-graph-3d-wrap").style.display = is3D ? "block" : "none";
       if (is3D) return renderRelationshipGraph3D(data, token);
-      pauseGraph3D();
+      stopGraph3D();
       renderRelationshipGraph2D(data);
     })
     .catch((err) => {
@@ -1355,7 +1356,30 @@ function renderRelationshipGraph2D({ nodes, links, egoNode }) {
   }
 }
 
-// ── 3D (WebGL) renderer: time-cube ─────────────────────────────────
+// ── 3D (WebGL) renderer ────────────────────────────────────────────
+//
+// Modelled on humd-editor's graph3d.js (same vendored 3d-force-graph):
+// orbit controls, a free 3D force layout, click = fly to the node,
+// double-click or ⌘/Ctrl-click = open the record (shift-double-click = ego
+// network), Rotate / Zoom / Fit buttons, and a fresh instance per draw that is
+// disposed afterwards — WebKit allows only a few WebGL contexts at a time.
+// Optional "Time axis" (graph3DTimeAxis): pins each node's height to its year
+// (birth, else first attested) and draws year planes + the timespan slab.
+// Links, labels and the time axis live in an SVG overlay projected through
+// graph2ScreenCoords() (WebGL lines can't be dashed, and the overlay makes it
+// into the PNG export).
+
+const GRAPH_3D_LINK_DISTANCE = { family: 30, other: 70 };
+const GRAPH_3D_CHARGE = -90;
+const GRAPH_3D_FLY_DISTANCE = 160; // camera distance after flying to a node
+const GRAPH_3D_FLY_MS = 1000;
+const GRAPH_3D_DOUBLE_CLICK_MS = 400;
+const GRAPH_3D_FIT_MS = 750;
+const GRAPH_3D_MIN_FIT_DISTANCE = 220; // so a small graph isn't shown huge
+const GRAPH_3D_ROTATE_SPEED = 0.6;
+const GRAPH_3D_HALO_SCALE = 1.45; // see-through sphere around the ego centre
+const GRAPH_3D_HALO_OPACITY = 0.25;
+const GRAPH_3D_FADED_ALPHA = 0.12;
 
 // Loads the vendored 3d-force-graph UMD bundle (~1.5 MB, includes three.js)
 // on first use only, so the page doesn't pay for it unless 3D is opened.
@@ -1377,15 +1401,47 @@ function loadGraph3DLib() {
   return graph3DLibPromise;
 }
 
-function pauseGraph3D() {
-  graph3DOverlayRunning = false;
-  if (graph3DInstance) graph3DInstance.pauseAnimation();
+// Tears down the current 3D drawing (if any) and gives its WebGL context back.
+function stopGraph3D() {
+  if (graph3DDrawing) {
+    graph3DDrawing.stop();
+    graph3DDrawing = null;
+  }
 }
 
 function rgbaString(hex, alpha) {
   const c = d3.color(hex);
   c.opacity = alpha;
   return c.toString();
+}
+
+function updateGraph3DToolbar() {
+  const bar = document.getElementById("graph-3d-toolbar");
+  if (!bar) return;
+  bar.classList.toggle("hidden", graphLayoutMode !== "3d");
+  document.getElementById("graph-3d-time").classList.toggle("active", graph3DTimeAxis);
+  document.getElementById("graph-3d-rotate").classList.toggle("active", graph3DRotate);
+}
+
+function setupGraph3DToolbar() {
+  const bar = document.getElementById("graph-3d-toolbar");
+  if (!bar || bar._wired) return;
+  bar._wired = true;
+  document.getElementById("graph-3d-time").addEventListener("click", () => {
+    graph3DTimeAxis = !graph3DTimeAxis;
+    saveGraphViewPrefs();
+    graph3DCameraKey = null; // the layout changes shape: refit
+    renderRelationshipGraph();
+  });
+  document.getElementById("graph-3d-rotate").addEventListener("click", () => {
+    graph3DRotate = !graph3DRotate;
+    saveGraphViewPrefs();
+    updateGraph3DToolbar();
+    if (graph3DDrawing) graph3DDrawing.setRotate(graph3DRotate);
+  });
+  document.getElementById("graph-3d-zoom-in").addEventListener("click", () => graph3DDrawing?.zoomBy(1.3));
+  document.getElementById("graph-3d-zoom-out").addEventListener("click", () => graph3DDrawing?.zoomBy(1 / 1.3));
+  document.getElementById("graph-3d-fit").addEventListener("click", () => graph3DDrawing?.fit());
 }
 
 async function renderRelationshipGraph3D({ nodes, links, egoNode }, token) {
@@ -1400,115 +1456,212 @@ async function renderRelationshipGraph3D({ nodes, links, egoNode }, token) {
   }
   if (token !== graphRenderToken) return;
 
-  const wrap = document.getElementById("relationship-graph-3d-wrap");
-  const mount = document.getElementById("relationship-graph-3d");
-  const overlayEl = document.getElementById("relationship-graph-3d-overlay");
-  const width = wrap.clientWidth || 800;
-  const height = wrap.clientHeight || 600;
+  // Remember the camera of the drawing being replaced, so a filter or legend
+  // change keeps the user's viewpoint (refit only when the ego network or the
+  // time axis changes, or the view is opened afresh).
+  const cameraKey = `${graphEgoCenter}|${graphEgoHops}|${graph3DTimeAxis}`;
+  const previousCamera = graph3DDrawing && graph3DCameraKey === cameraKey ? graph3DDrawing.camera() : null;
+  stopGraph3D();
+  graph3DCameraKey = cameraKey;
 
-  // One long-lived instance, reused across re-renders, so repeated filter
-  // changes never leak WebGL contexts.
-  if (!graph3DInstance) {
-    graph3DInstance = ForceGraph3D({
-      rendererConfig: { antialias: true, alpha: true, preserveDrawingBuffer: true },
-    })(mount)
-      .backgroundColor("#fafbfc")
-      .showNavInfo(false)
-      .nodeRelSize(1)
-      .nodeOpacity(0.95)
-      .nodeResolution(16)
-      .nodeLabel(() => "")
-      .linkLabel(() => "")
-      // WebGL lines can't be dashed/dotted, so links are drawn in the SVG
-      // overlay instead (still part of the force layout, just not rendered).
-      .linkVisibility(false)
-      .cooldownTime(4000); // settle (and fit the camera) within a few seconds
-  }
-  const fg = graph3DInstance;
-  fg.width(width).height(height).resumeAnimation();
+  const wrap = document.getElementById("relationship-graph-3d-wrap");
+  const mountRoot = document.getElementById("relationship-graph-3d");
+  const overlayEl = document.getElementById("relationship-graph-3d-overlay");
+  let width = wrap.clientWidth || 800;
+  let height = wrap.clientHeight || 600;
+  const el = document.createElement("div");
+  el.className = "graph-canvas-3d";
+  mountRoot.replaceChildren(el);
   d3.select(overlayEl).attr("width", width).attr("height", height);
 
-  // Vertical axis = time. Nodes with a year are pinned to their height
-  // (fy); nodes without one float wherever the force layout puts them.
+  // Size every node as a sphere of radius d.r / 3 (degree-scaled).
+  nodes.forEach((n) => (n.radius3d = n.r / 3));
+
+  // Time axis: pin heights to years. Nodes without a year float freely.
   const years = nodes.map((n) => n.year).filter((y) => y !== null);
   const minYear = d3.min(years);
   const maxYear = d3.max(years);
   const halfHeight = Math.max(120, Math.min(400, nodes.length * 3));
   const yearToY =
-    years.length >= 2 && minYear !== maxYear
+    graph3DTimeAxis && years.length >= 2 && minYear !== maxYear
       ? d3.scaleLinear().domain([minYear, maxYear]).range([-halfHeight, halfHeight])
       : null;
   nodes.forEach((n) => {
     n.fy = yearToY && n.year !== null ? yearToY(n.year) : undefined;
   });
+  // The ego centre stays in the middle (at its own height with the time axis).
+  if (egoNode) {
+    egoNode.fx = 0;
+    egoNode.fz = 0;
+    if (!yearToY || egoNode.year === null) egoNode.fy = 0;
+  }
 
-  // Interaction state read by the accessors below.
+  // Interaction state.
+  let fg = null;
+  let stopped = false;
+  let frame = 0;
   let hovered = null;
   let searchMatches = null;
   let neighbourIds = new Set();
+  let lastClick = { node: null, time: 0 };
+  let fitTimer = null;
+  let halo = null;
   const adjacency = new Map(nodes.map((n) => [n.id, new Set()]));
   links.forEach((l) => {
     adjacency.get(graphLinkEndId(l.source)).add(graphLinkEndId(l.target));
     adjacency.get(graphLinkEndId(l.target)).add(graphLinkEndId(l.source));
   });
-  const highlightIds = () => {
-    if (hovered) return neighbourIds;
-    return searchMatches;
-  };
+  const highlightIds = () => (hovered ? neighbourIds : searchMatches);
   const isHighlightedLink = (l, ids) =>
-    ids && (ids.has(l.source.id ?? l.source) || ids.has(l.target.id ?? l.target)) &&
+    ids &&
+    (ids.has(l.source.id ?? l.source) || ids.has(l.target.id ?? l.target)) &&
     (!hovered || l.source.id === hovered.id || l.target.id === hovered.id);
 
   const nodeColorFn = (d) => {
     const ids = highlightIds();
-    const dim = ids && !ids.has(d.id) ? 0.12 : 1;
+    const dim = ids && !ids.has(d.id) ? GRAPH_3D_FADED_ALPHA : 1;
     const base = hovered && d.id === hovered.id ? graphNodeHoverColor(d) : graphNodeColor(d);
     return rgbaString(base, graphNodeBaseOpacity(d) * dim);
   };
   const refreshStyles = () => {
-    fg.nodeColor(nodeColorFn); // links restyle themselves in the per-frame overlay
+    if (fg) fg.nodeColor(nodeColorFn); // links restyle themselves in the overlay
   };
 
-  let clickTimer = null;
-  let lastClick = { id: null, time: 0 };
+  const flyTo = (node) => {
+    if (!fg || !Number.isFinite(node.x)) return;
+    const distance = Math.hypot(node.x, node.y, node.z);
+    const k = 1 + GRAPH_3D_FLY_DISTANCE / (distance || 1);
+    const position =
+      distance < 1
+        ? { x: 0, y: 0, z: GRAPH_3D_FLY_DISTANCE }
+        : { x: node.x * k, y: node.y * k, z: node.z * k };
+    fg.cameraPosition(position, { x: node.x, y: node.y, z: node.z }, GRAPH_3D_FLY_MS);
+  };
 
-  fg.nodeVal((d) => Math.pow(d.r / 3, 3)) // sphere radius ∝ d.r (degree)
+  // Bring every node into view, from the direction the camera looks from now.
+  // Returns false when there is nothing placed yet to fit.
+  const fit = (ms = GRAPH_3D_FIT_MS) => {
+    const placed = nodes.filter((n) => Number.isFinite(n.x));
+    if (!fg || placed.length === 0) return false;
+    const mean = (axis) => placed.reduce((sum, n) => sum + n[axis], 0) / placed.length;
+    const c = egoNode && !yearToY ? { x: 0, y: 0, z: 0 } : { x: mean("x"), y: mean("y"), z: mean("z") };
+    const reach = Math.max(
+      ...placed.map((n) => Math.hypot(n.x - c.x, n.y - c.y, n.z - c.z) + n.radius3d),
+    );
+    const camera = fg.camera();
+    const halfFov = (camera.fov * Math.PI) / 360;
+    const half = Math.min(halfFov, Math.atan(Math.tan(halfFov) * camera.aspect));
+    const distance = Math.max(GRAPH_3D_MIN_FIT_DISTANCE, (reach / Math.sin(half)) * 1.05);
+    const { target } = fg.controls();
+    let dir = {
+      x: camera.position.x - target.x,
+      y: camera.position.y - target.y,
+      z: camera.position.z - target.z,
+    };
+    const length = Math.hypot(dir.x, dir.y, dir.z);
+    dir = length > 0 ? { x: dir.x / length, y: dir.y / length, z: dir.z / length } : { x: 0, y: 0, z: 1 };
+    fg.cameraPosition(
+      { x: c.x + dir.x * distance, y: c.y + dir.y * distance, z: c.z + dir.z * distance },
+      c,
+      ms,
+    );
+    return true;
+  };
+
+  const zoomBy = (factor) => {
+    if (!fg) return;
+    const { target } = fg.controls();
+    const { position } = fg.camera();
+    const towards = (axis) => target[axis] + (position[axis] - target[axis]) / factor;
+    fg.cameraPosition(
+      { x: towards("x"), y: towards("y"), z: towards("z") },
+      { x: target.x, y: target.y, z: target.z },
+      300,
+    );
+  };
+
+  // A larger, see-through sphere around the ego centre, built from the node's
+  // own sphere since the library doesn't expose three.js itself.
+  const addHalo = (sphere) => {
+    halo = new sphere.constructor(sphere.geometry, sphere.material.clone());
+    halo.material.color.set("#333333");
+    halo.material.transparent = true;
+    halo.material.depthWrite = false;
+    halo.scale.setScalar(GRAPH_3D_HALO_SCALE);
+    halo.raycast = () => {}; // not something to hover
+    sphere.add(halo);
+  };
+
+  fg = new ForceGraph3D(el, {
+    controlType: "orbit",
+    rendererConfig: { antialias: true, alpha: true, preserveDrawingBuffer: true },
+  })
+    .width(width)
+    .height(height)
+    .backgroundColor("#fafbfc")
+    .showNavInfo(false)
+    .nodeId("id")
+    .nodeRelSize(1)
+    .nodeVal((n) => n.radius3d ** 3) // a sphere of radius radius3d
+    .nodeResolution(16)
+    .nodeOpacity(0.95)
     .nodeColor(nodeColorFn)
+    .nodeLabel(() => "")
+    .linkLabel(() => "")
+    // WebGL lines can't be dashed/dotted, so links are drawn in the SVG
+    // overlay instead (still part of the force layout, just not rendered).
+    .linkVisibility(false)
+    .showPointerCursor((obj) => !!obj)
+    .warmupTicks(egoNode ? 300 : 0)
+    .cooldownTicks(egoNode ? 100 : 400)
     .onNodeHover((node) => {
       hovered = node || null;
       neighbourIds = node ? new Set([node.id, ...adjacency.get(node.id)]) : new Set();
-      mount.style.cursor = node ? "pointer" : "";
       refreshStyles();
     })
-    .onNodeClick((node) => {
-      const now = Date.now();
-      clearTimeout(clickTimer);
-      if (lastClick.id === node.id && now - lastClick.time < 350) {
-        lastClick = { id: null, time: 0 };
-        enterEgoNetwork(node.id);
+    // ⌘/Ctrl-click or a double-click opens the record (shift-double-click:
+    // its ego network); a single click flies the camera to the node.
+    .onNodeClick((node, event) => {
+      if (event && (event.metaKey || event.ctrlKey)) {
+        openEditModal(node.id);
         return;
       }
-      lastClick = { id: node.id, time: now };
-      clickTimer = setTimeout(() => openEditModal(node.id), GRAPH_CLICK_DELAY_MS + 100);
-    })
-    .graphData({ nodes, links });
-
-  fg.d3Force("link").distance((l) => {
-    const familyTypes = [...RELATIONSHIP_GROUPS.family, "child", "sibling"];
-    return familyTypes.includes(l.type) ? 30 : 70;
-  });
-  fg.d3Force("charge").strength(-60);
-  fg.d3ReheatSimulation();
-
-  // Fit the camera when the view first opens or the ego network changes —
-  // not on every filter/legend tweak, so the user's camera angle survives.
-  const fitKey = `${graphEgoCenter}|${graphEgoHops}`;
-  if (graph3DFitKey !== fitKey) {
-    graph3DFitKey = fitKey;
-    fg.onEngineStop(() => {
-      fg.onEngineStop(() => {});
-      fg.zoomToFit(600, 40);
+      const now = Date.now();
+      if (lastClick.node === node && now - lastClick.time < GRAPH_3D_DOUBLE_CLICK_MS) {
+        lastClick = { node: null, time: 0 };
+        if (event && event.shiftKey) enterEgoNetwork(node.id);
+        else openEditModal(node.id);
+        return;
+      }
+      lastClick = { node, time: now };
+      flyTo(node);
     });
+
+  fg.d3Force("link").distance((l) =>
+    [...RELATIONSHIP_GROUPS.family, "child", "sibling"].includes(l.type)
+      ? GRAPH_3D_LINK_DISTANCE.family
+      : GRAPH_3D_LINK_DISTANCE.other,
+  );
+  fg.d3Force("charge").strength(GRAPH_3D_CHARGE);
+  const controls = fg.controls();
+  controls.autoRotate = graph3DRotate;
+  controls.autoRotateSpeed = GRAPH_3D_ROTATE_SPEED;
+  fg.graphData({ nodes, links });
+  graph3DInstance = fg;
+
+  if (previousCamera) {
+    fg.cameraPosition(previousCamera.position, previousCamera.target, 0);
+  } else {
+    // Fit once the layout has (mostly) settled. The library applies new data
+    // asynchronously, so a fit attempted before any node has a position
+    // doesn't count — the engine-stop callback tries again.
+    let fitted = false;
+    const fitOnce = () => {
+      if (fitted || !fg) return;
+      fitted = fit();
+    };
+    fg.onEngineStop(fitOnce);
+    fitTimer = setTimeout(fitOnce, egoNode ? 300 : 1500);
   }
 
   function applySearch(query) {
@@ -1517,11 +1670,7 @@ async function renderRelationshipGraph3D({ nodes, links, egoNode }, token) {
     refreshStyles();
     // A unique match: fly the camera to it.
     if (searchMatches && searchMatches.size === 1) {
-      const n = nodes.find((d) => searchMatches.has(d.id));
-      if (n && Number.isFinite(n.x)) {
-        const distRatio = 1 + 120 / (Math.hypot(n.x, n.y, n.z) || 1);
-        fg.cameraPosition({ x: n.x * distRatio, y: n.y * distRatio, z: n.z * distRatio }, n, 1000);
-      }
+      flyTo(nodes.find((d) => searchMatches.has(d.id)));
     }
   }
   graphViewHooks = { applySearch, savePNG: () => saveGraph3DAsPNG(overlayEl) };
@@ -1531,10 +1680,8 @@ async function renderRelationshipGraph3D({ nodes, links, egoNode }, token) {
     applyNetworkSearchHighlight(networkSearchInput.value);
   }
 
-  // SVG overlay, redrawn every animation frame while the 3D view is visible:
-  // the time axis with year planes, the timespan slider's window as a
-  // translucent slab, and on-demand labels — all positioned by projecting 3D
-  // graph coordinates to the screen.
+  // SVG overlay, redrawn every animation frame: time axis + year planes and
+  // the timespan slab (time-axis mode only), the links, and on-demand labels.
   const overlay = d3.select(overlayEl);
   overlay.selectAll("*").remove();
   const planesG = overlay.append("g");
@@ -1562,63 +1709,63 @@ async function renderRelationshipGraph3D({ nodes, links, egoNode }, token) {
     }
     const placed = nodes.filter((n) => Number.isFinite(n.x));
     if (!placed.length) return;
-    const pad = 20;
-    const minX = d3.min(placed, (n) => n.x) - pad;
-    const maxX = d3.max(placed, (n) => n.x) + pad;
-    const minZ = d3.min(placed, (n) => n.z) - pad;
-    const maxZ = d3.max(placed, (n) => n.z) + pad;
     const project = (x, y, z) => fg.graph2ScreenCoords(x, y, z);
-    const planePoints = (y) =>
-      [
-        [minX, y, minZ],
-        [maxX, y, minZ],
-        [maxX, y, maxZ],
-        [minX, y, maxZ],
-      ]
-        .map(([x, yy, z]) => project(x, yy, z))
-        .map((p) => `${p.x},${p.y}`)
-        .join(" ");
 
-    // Year planes + axis labels along the front-left vertical edge
-    planesG
-      .selectAll("polygon")
-      .data(yearTicks)
-      .join("polygon")
-      .attr("points", (t) => planePoints(yearToY(t)))
-      .attr("fill", "none")
-      .attr("stroke", "#c5ccd3")
-      .attr("stroke-width", 0.7)
-      .attr("stroke-dasharray", "3,3");
-    axisG
-      .selectAll("text")
-      .data(yearTicks)
-      .join("text")
-      .each(function (t) {
-        const p = project(minX, yearToY(t), maxZ);
-        d3.select(this).attr("x", p.x - 6).attr("y", p.y + 3);
-      })
-      .attr("text-anchor", "end")
-      .attr("font-size", "10px")
-      .attr("font-family", "sans-serif")
-      .attr("fill", "#7a8691")
-      .text((t) => t);
+    if (yearToY) {
+      const pad = 20;
+      const minX = d3.min(placed, (n) => n.x) - pad;
+      const maxX = d3.max(placed, (n) => n.x) + pad;
+      const minZ = d3.min(placed, (n) => n.z) - pad;
+      const maxZ = d3.max(placed, (n) => n.z) + pad;
+      const planePoints = (y) =>
+        [
+          [minX, y, minZ],
+          [maxX, y, minZ],
+          [maxX, y, maxZ],
+          [minX, y, maxZ],
+        ]
+          .map(([x, yy, z]) => project(x, yy, z))
+          .map((p) => `${p.x},${p.y}`)
+          .join(" ");
 
-    // Timespan slider window as a slab between its two year planes
-    const slab =
-      yearToY && timespanFilterIsActive()
+      planesG
+        .selectAll("polygon")
+        .data(yearTicks)
+        .join("polygon")
+        .attr("points", (t) => planePoints(yearToY(t)))
+        .attr("fill", "none")
+        .attr("stroke", "#c5ccd3")
+        .attr("stroke-width", 0.7)
+        .attr("stroke-dasharray", "3,3");
+      axisG
+        .selectAll("text")
+        .data(yearTicks)
+        .join("text")
+        .each(function (t) {
+          const p = project(minX, yearToY(t), maxZ);
+          d3.select(this).attr("x", p.x - 6).attr("y", p.y + 3);
+        })
+        .attr("text-anchor", "end")
+        .attr("font-size", "10px")
+        .attr("font-family", "sans-serif")
+        .attr("fill", "#7a8691")
+        .text((t) => t);
+
+      const slab = timespanFilterIsActive()
         ? [
             yearToY(Math.max(minYear, Math.min(maxYear, timespanFrom))),
             yearToY(Math.max(minYear, Math.min(maxYear, timespanTo))),
           ]
         : [];
-    slabG
-      .selectAll("polygon")
-      .data(slab)
-      .join("polygon")
-      .attr("points", (y) => planePoints(y))
-      .attr("fill", "rgba(90,157,181,0.10)")
-      .attr("stroke", "rgba(90,157,181,0.6)")
-      .attr("stroke-width", 1);
+      slabG
+        .selectAll("polygon")
+        .data(slab)
+        .join("polygon")
+        .attr("points", (y) => planePoints(y))
+        .attr("fill", "rgba(90,157,181,0.10)")
+        .attr("stroke", "rgba(90,157,181,0.6)")
+        .attr("stroke-width", 1);
+    }
 
     // Links, styled per relationship type (graphLinkStyle)
     const ids = highlightIds();
@@ -1642,7 +1789,9 @@ async function renderRelationshipGraph3D({ nodes, links, egoNode }, token) {
         ids ? (isHighlightedLink(l, ids) ? 0.95 : 0.06) : l.inferred ? 0.35 : 0.75,
       );
 
-    // Labels on demand
+    // Labels on demand, just below each sphere however near it is: always for
+    // small graphs, the ego centre, hovered node + neighbours, search matches,
+    // and nodes close to the camera.
     const cam = fg.camera().position;
     const labelled = placed
       .filter(
@@ -1654,40 +1803,90 @@ async function renderRelationshipGraph3D({ nodes, links, egoNode }, token) {
       )
       .slice(0, GRAPH_3D_MAX_LABELS);
     labelsG
-      .selectAll("text")
+      .selectAll("g")
       .data(labelled, (n) => n.id)
-      .join("text")
-      .each(function (n) {
-        const p = project(n.x, n.y + n.r / 3 + 2, n.z);
-        d3.select(this).attr("x", p.x).attr("y", p.y - 4);
+      .join((enter) => {
+        const g = enter.append("g").attr("text-anchor", "middle").attr("font-family", "sans-serif");
+        const textHalo = (sel) =>
+          sel.attr("stroke", "#fafbfc").attr("stroke-width", 3).attr("paint-order", "stroke");
+        g.append("text").attr("class", "n").attr("font-size", "11px").attr("font-weight", "600").attr("fill", "#333").call(textHalo);
+        g.append("text").attr("class", "d").attr("font-size", "9px").attr("fill", "#666").attr("dy", 11).call(textHalo);
+        return g;
       })
-      .attr("text-anchor", "middle")
-      .attr("font-size", "11px")
-      .attr("font-weight", "600")
-      .attr("font-family", "sans-serif")
-      .attr("fill", "#333")
-      .attr("stroke", "#fafbfc")
-      .attr("stroke-width", 3)
-      .attr("paint-order", "stroke")
-      .attr("opacity", (n) => graphNodeBaseOpacity(n) * (ids && !ids.has(n.id) ? 0.3 : 1))
-      .text((n) => n.name);
+      .each(function (n) {
+        const p = project(n.x, n.y, n.z);
+        const top = project(n.x, n.y + n.radius3d, n.z);
+        const below = Math.hypot(top.x - p.x, top.y - p.y) + 12;
+        const g = d3.select(this).attr("transform", `translate(${p.x},${p.y + below})`);
+        g.select("text.n").text(n.name);
+        g.select("text.d").text(n.details);
+      })
+      .attr("opacity", (n) => graphNodeBaseOpacity(n) * (ids && !ids.has(n.id) ? 0.3 : 1));
   }
 
-  if (!graph3DOverlayRunning) {
-    graph3DOverlayRunning = true;
-    const loop = () => {
-      if (!graph3DOverlayRunning || wrap.offsetParent === null) {
-        // View hidden (another sub-view or the table): stop rendering too.
-        // renderRelationshipGraph() resumes both when the graph is reopened.
-        pauseGraph3D();
-        return;
+  // Each frame: redraw the overlay, give the ego centre its halo, and stop
+  // everything once the 3D view is no longer visible (another sub-view or the
+  // table) — renderRelationshipGraph() draws it afresh when it's reopened.
+  const everyFrame = () => {
+    if (stopped) return;
+    if (wrap.offsetParent === null) {
+      stopGraph3D();
+      return;
+    }
+    frame = requestAnimationFrame(everyFrame);
+    drawOverlay();
+    if (egoNode && egoNode.__threeObj && halo?.parent !== egoNode.__threeObj) addHalo(egoNode.__threeObj);
+    if (halo) {
+      const ids = highlightIds();
+      halo.material.opacity =
+        ids && !ids.has(egoNode.id) ? GRAPH_3D_FADED_ALPHA * GRAPH_3D_HALO_OPACITY : GRAPH_3D_HALO_OPACITY;
+    }
+  };
+
+  const resize = new ResizeObserver(() => {
+    if (!fg || !wrap.clientWidth || !wrap.clientHeight) return;
+    width = wrap.clientWidth;
+    height = wrap.clientHeight;
+    fg.width(width).height(height);
+    d3.select(overlayEl).attr("width", width).attr("height", height);
+  });
+  resize.observe(wrap);
+
+  graph3DDrawing = {
+    stop() {
+      stopped = true;
+      clearTimeout(fitTimer);
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      if (fg) {
+        // Give the WebGL context back: WebKit allows only a few at a time.
+        const renderer = fg.renderer();
+        try {
+          fg._destructor();
+          renderer.dispose();
+          renderer.forceContextLoss();
+        } catch (err) {
+          console.warn("3D graph cleanup:", err);
+        }
+        fg = null;
       }
-      graph3DDrawOverlay();
-      requestAnimationFrame(loop);
-    };
-    requestAnimationFrame(loop);
-  }
-  graph3DDrawOverlay = drawOverlay;
+      graph3DInstance = null;
+      el.remove();
+      overlay.selectAll("*").remove();
+    },
+    camera() {
+      if (!fg) return null;
+      const { x, y, z } = fg.camera().position;
+      const { target } = fg.controls();
+      return { position: { x, y, z }, target: { x: target.x, y: target.y, z: target.z } };
+    },
+    fit: () => fit(),
+    zoomBy,
+    setRotate(on) {
+      if (fg) fg.controls().autoRotate = on;
+    },
+  };
+  everyFrame();
 }
 
 // ── PNG export ─────────────────────────────────────────────────────

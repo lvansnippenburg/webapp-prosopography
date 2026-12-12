@@ -360,6 +360,7 @@
                         <tr>
                             <th></th>
                             <th data-col="origin">Origin</th>
+                            <th data-col="religion" title="Religion">Rel</th>
                             <th data-col="lastname">Lastname</th>
                             <th data-col="firstname">Firstname</th>
                             <th data-col="profession">Profession</th>
@@ -850,6 +851,15 @@
                             <button class="btn-ghost btn-small" id="graph-ego-clear" title="Show the full graph (Esc)">
                                 Show all
                             </button>
+                        </div>
+                        <div id="graph-3d-toolbar" class="graph-3d-toolbar hidden">
+                            <button class="btn-ghost btn-small" id="graph-3d-time" title="Height = year (birth, else first attested), with year planes">
+                                Time axis
+                            </button>
+                            <button class="btn-ghost btn-small" id="graph-3d-rotate" title="Turn the 3D graph slowly">Rotate</button>
+                            <button class="btn-ghost btn-small" id="graph-3d-zoom-out" title="Zoom out">−</button>
+                            <button class="btn-ghost btn-small" id="graph-3d-zoom-in" title="Zoom in">+</button>
+                            <button class="btn-ghost btn-small" id="graph-3d-fit" title="Fit the whole graph into view">Fit</button>
                         </div>
                         <div id="graph-hint" class="graph-hint"></div>
                     </div>

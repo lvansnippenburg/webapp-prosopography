@@ -39,11 +39,34 @@ let searchScopes = ["all"]; // Multiple scopes for search
 let regexMode = false;
 let advancedMode = false;
 let exactMode = false; // Require a full (case-insensitive) match instead of "contains"
-let graphLayoutMode = "force"; // "force", "tree" or "3d" (see renderRelationshipGraph in modal.js)
+// Graph view preferences, remembered across sessions (like humd-editor's
+// graph): the layout, and the 3D view's time axis and auto-rotation.
+const GRAPH_VIEW_KEY = "graphView";
+function loadGraphViewPrefs() {
+  try {
+    return JSON.parse(localStorage.getItem(GRAPH_VIEW_KEY)) || {};
+  } catch {
+    return {}; // no localStorage (tests) or unreadable JSON
+  }
+}
+function saveGraphViewPrefs() {
+  try {
+    localStorage.setItem(
+      GRAPH_VIEW_KEY,
+      JSON.stringify({ mode: graphLayoutMode, timeAxis: graph3DTimeAxis, rotate: graph3DRotate }),
+    );
+  } catch {
+    // ignore: preferences just won't persist
+  }
+}
+const savedGraphView = loadGraphViewPrefs();
+let graphLayoutMode = ["force", "tree", "3d"].includes(savedGraphView.mode) ? savedGraphView.mode : "force"; // see renderRelationshipGraph in modal.js
+let graph3DTimeAxis = savedGraphView.timeAxis === true; // 3D: height = year
+let graph3DRotate = savedGraphView.rotate === true; // 3D: turn slowly
 let graphViewHooks = null; // {applySearch(q), savePNG?()} from whichever graph renderer is active
 let graphEgoCenter = null; // uuid the ego-network view is centred on, or null for the full graph
 let graphEgoHops = 2; // ego-network radius in relationship hops
-let graph3DInstance = null; // long-lived ForceGraph3D instance, created on first 3D render
+let graph3DInstance = null; // ForceGraph3D instance of the live 3D drawing (null when none)
 let searchHistory = [];
 const MAX_SEARCH_HISTORY = 20;
 let activeRelationshipTypes = new Set(); // Tracks which relationship types are active in network view
@@ -303,6 +326,43 @@ function originFlags(origin) {
       if (flag && !flags.includes(flag)) flags.push(flag);
     });
   return flags;
+}
+
+// Small inline-SVG icon for the table's "Rel" (religion) column. Religion is
+// free text, so values are grouped by keyword (case-insensitive):
+//   catholic — anything starting with "Catholic", incl. "Catholic (former
+//              Lutheran)" / "Catholic (former Protestant)": a Latin cross
+//   protestant — Protestant, Lutheran, Reformed: an open Bible
+//   jewish — Star of David;  muslim — crescent and star
+// Self-drawn SVG (not emoji) so the icons look the same on every platform and
+// can be coloured via CSS. Returns "" for blank values; an unrecognised value
+// gets a neutral dot so it isn't invisible (the cell's title shows the text).
+const RELIGION_ICON_SVGS = {
+  catholic:
+    '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M6.5 1h3v3.5H13v3H9.5V15h-3V7.5H3v-3h3.5z"/></svg>',
+  protestant:
+    '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M1 3.2C2.9 2.4 5.6 2.4 7.4 3.6v10.2C5.6 12.6 2.9 12.6 1 13.4zM15 3.2c-1.9-.8-4.6-.8-6.4.4v10.2c1.8-1.2 4.5-1.2 6.4-.4z"/></svg>',
+  jewish:
+    '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M8 1.5 14 12H2zM8 14.5 2 4h12z"/></svg>',
+  muslim:
+    '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M9.6 2.2A6 6 0 1 0 9.6 13.8 4.8 4.8 0 1 1 9.6 2.2z"/><path fill="currentColor" d="m12.4 5.6.7 1.5 1.6.2-1.2 1.1.3 1.6-1.4-.8-1.4.8.3-1.6-1.2-1.1 1.6-.2z"/></svg>',
+};
+
+function religionGroup(religion) {
+  const v = String(religion || "").trim().toLowerCase();
+  if (!v) return null;
+  if (v.startsWith("catholic")) return "catholic";
+  if (/^(protestant|lutheran|reformed)\b/.test(v)) return "protestant";
+  if (/^(jewish|jew)\b/.test(v)) return "jewish";
+  if (/^(muslim|moslem)\b/.test(v)) return "muslim";
+  return "other";
+}
+
+function religionIcon(religion) {
+  const group = religionGroup(religion);
+  if (!group) return "";
+  const svg = RELIGION_ICON_SVGS[group] || '<span aria-hidden="true">•</span>';
+  return `<span class="religion-icon religion-${group}">${svg}</span>`;
 }
 
 function notify(msg, type = "info", duration = 3500) {

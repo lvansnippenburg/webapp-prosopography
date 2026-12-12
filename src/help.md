@@ -460,11 +460,16 @@ The graph view has a sidebar to switch between four sub-views:
 - Scroll to zoom; drag background to pan. The graph zooms to fit once the layout settles.
 - **Node size** reflects how many relationships an entity has — hubs stand out.
 - **Labels on demand:** names appear when you zoom in, for the hovered node and its neighbours, and for search matches (small graphs are always fully labelled).
-- **Ego network:** click a node to open its record; **double-click** it to show only its neighbourhood (1–3 hops, chosen in the bar at the top). **Show all** or **Esc** returns to the full graph.
+- **Ego network:** click a node to open its record; **double-click** it (in 3D: **shift-double-click**) to show only its neighbourhood (1–3 hops, chosen in the bar at the top). **Show all** or **Esc** returns to the full graph.
 - **Timespan slider:** connected people who fall *outside* the selected window stay in the graph but are drawn faded with a dashed outline.
 - Click **📷 Save PNG** to export the graph
 - The layout toggle cycles **Force** (free-floating) → **Tree** (generations stacked by parent/child depth) → **3D**. In Tree mode, people within the same generation are ordered left-to-right by year of birth where that's known; people without a usable year drift toward the center.
-- **3D (time-cube):** the network floats in 3D with **height = year** (birth year, else first attested year), so generations stack upward through time and contemporaries share a level. Dashed planes mark the years; drag to rotate, right-drag to pan, scroll to zoom. A narrowed timespan slider shows as a translucent slab. Note that heights use *birth* year while the slider filters on *attested* years, so people inside the slab's filter can sit below it. People without any usable year float freely. Searching for a single match flies the camera to it.
+- **3D:** the network floats freely in space (works like the graph in humd-editor). Drag to turn it, right-drag to pan, scroll to zoom.
+  - **Click** a node to fly the camera to it; **double-click** or **⌘-click** opens the record; **shift-double-click** shows its ego network (the centre person gets a grey halo).
+  - Buttons at the top right: **Time axis**, **Rotate** (turns the graph slowly), **−** / **+** (zoom) and **Fit** (bring everything into view).
+  - **Time axis:** height = year (birth year, else first attested year), so generations stack upward through time and contemporaries share a level. Dashed planes mark the years, and a narrowed timespan slider shows as a translucent slab. Heights use *birth* year while the slider filters on *attested* years, so people inside the slab's filter can sit below it. People without any usable year float freely.
+  - Searching for a single match flies the camera to it.
+  - The chosen layout and the Time axis / Rotate settings are remembered next time.
 - **Line styles** show the kind of relationship (no arrowheads; the legend behind the filter button shows each style):
   - solid blue — by marriage (Married)
   - dashed blue — same generation (Brother, Sister)

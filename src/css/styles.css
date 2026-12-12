@@ -425,6 +425,37 @@ tbody td {
     white-space: nowrap;
 }
 
+/* Religion icons in the table's "Rel" column (religionIcon() in core.js) */
+.religion-cell {
+    text-align: center;
+    white-space: nowrap;
+}
+
+.religion-icon {
+    display: inline-flex;
+    vertical-align: middle;
+}
+
+.religion-catholic {
+    color: #b03a2e;
+}
+
+.religion-protestant {
+    color: #2e5f8a;
+}
+
+.religion-jewish {
+    color: #1f6fb2;
+}
+
+.religion-muslim {
+    color: #1e8449;
+}
+
+.religion-other {
+    color: var(--mid-grey);
+}
+
 .tag {
     display: inline-block;
     background: var(--ice-blue);
@@ -1253,6 +1284,35 @@ hr {
 
 .graph-ego-bar.hidden {
     display: none;
+}
+
+.graph-canvas-3d {
+    position: absolute;
+    inset: 0;
+}
+
+/* 3D view controls (Time axis, Rotate, zoom, Fit), top right */
+.graph-3d-toolbar {
+    position: absolute;
+    top: 8px;
+    right: 12px;
+    display: flex;
+    gap: 6px;
+    z-index: 2;
+}
+
+.graph-3d-toolbar.hidden {
+    display: none;
+}
+
+.graph-3d-toolbar button {
+    background: rgba(255, 255, 255, 0.92);
+    min-width: 30px;
+}
+
+.graph-3d-toolbar button.active {
+    background: var(--ice-blue);
+    border-color: var(--ice-blue-dark);
 }
 
 .graph-hint {
